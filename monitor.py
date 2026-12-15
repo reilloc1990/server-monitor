@@ -17,6 +17,7 @@ import time
 import urllib.request
 import urllib.error
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "60"))
 # A machine must look offline this many polls in a row before we alert.
@@ -26,7 +27,9 @@ VAST_OFFLINE_AFTER_S = int(os.environ.get("VAST_OFFLINE_AFTER_S", "90"))
 STATE_FILE = os.environ.get("STATE_FILE", "monitor_state.json")
 # Alert about an unreachable API only after this many failed polls in a row.
 FETCH_ERROR_POLLS = int(os.environ.get("FETCH_ERROR_POLLS", "3"))
-HEARTBEAT_HOURS = float(os.environ.get("HEARTBEAT_HOURS", "24"))
+# Fleet check-in: posted on startup, then daily at this local time ("" turns it off).
+CHECKIN_TIME = os.environ.get("CHECKIN_TIME", "08:00")
+CHECKIN_TZ = os.environ.get("CHECKIN_TZ", "America/New_York")
 
 VAST_URL = "https://console.vast.ai/api/v0/machines/"
 HYDRA_BASE = os.environ.get("HYDRA_BASE", "https://brokkr.hydrahost.com/api/v1")
@@ -202,6 +205,20 @@ def alert(emoji, serial, what, *details):
     send_alert(f"{emoji} **{serial}** {what}\n" + " · ".join(d for d in details if d))
 
 
+def checkin_due(state):
+    """True on startup and once a day after CHECKIN_TIME (local), so a dead monitor gets noticed."""
+    if not CHECKIN_TIME:
+        return False
+    if not state.get("started"):
+        state["started"] = True
+        return True
+    now = datetime.now(ZoneInfo(CHECKIN_TZ))
+    hh, mm = map(int, CHECKIN_TIME.split(":"))
+    target = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    last = state.get("last_checkin")
+    return now >= target and (not last or datetime.fromisoformat(last) < target)
+
+
 def poll(state):
     seen, errors = collect()
     # Same physical box on both platforms? (Hydra nickname == Vast hostname)
@@ -275,8 +292,7 @@ def poll(state):
         prev["online"] = online
         machines[k] = prev
 
-    # Daily "I'm alive" summary so a dead monitor is noticed.
-    if HEARTBEAT_HOURS and time.time() - state.get("last_heartbeat", 0) > HEARTBEAT_HOURS * 3600:
+    if checkin_due(state):
         hyd = {serial_of(m["label"]) for k, m in machines.items() if k.startswith("hydra:")}
         vst = {serial_of(m["label"]) for k, m in machines.items() if k.startswith("vast:")}
         issues = {}  # serial -> list of problems
@@ -293,7 +309,7 @@ def poll(state):
         lines = [f"• **{sn}**: " + "; ".join(p) for sn, p in sorted(bad.items())]
         send_alert(f"💓 **Fleet check-in**: {len(hyd | vst)} servers ({len(hyd & vst)} also on Vast). "
                    + (f"{len(bad)} need attention:\n" + "\n".join(lines) if bad else "All healthy."))
-        state["last_heartbeat"] = time.time()
+        state["last_checkin"] = datetime.now(ZoneInfo(CHECKIN_TZ)).isoformat()
     log(f"poll ok: {len(seen)} machines, {len(errors)} errors")
 
 
@@ -306,6 +322,7 @@ def main():
         print(json.dumps(hydra_fetch(), indent=1)[:20000])
         return
     state = load_state()
+    state["started"] = False  # post a check-in on every (re)start
     while True:
         try:
             poll(state)

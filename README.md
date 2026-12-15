@@ -7,21 +7,19 @@ Polls every Vast account and Hydra Host (Brokkr) once a minute and posts to Slac
 - 🟠 reports an **error**: a Vast VM error, a failed Hydra GPU validation, or a failed Hydra diagnostic report
 - 🟢 **recovers** from any of the above
 - ⚠️ the monitor can't reach an account's API 3 polls in a row (rate limits are retried first)
-- 💓 once a day, plus on first start: a summary of the fleet, so a dead monitor gets noticed
+- 💓 fleet check-in at 8 AM Eastern daily and on every start: the servers needing attention, by serial, so a dead monitor gets noticed
 
 Standard-library Python 3 only. No pip install needed.
 
 ## Install on a VM (systemd)
+Needs any Linux VM with systemd, git and Python 3.9+ (Ubuntu 22.04/24.04 and Debian 12 have all of these).
 ```
-sudo useradd -r -s /usr/sbin/nologin monitor
-sudo git clone <this repo> /opt/server-monitor
-sudo cp /opt/server-monitor/.env.example /opt/server-monitor/.env
-sudo nano /opt/server-monitor/.env            # paste keys + webhooks
-sudo chown -R monitor: /opt/server-monitor && sudo chmod 600 /opt/server-monitor/.env
-sudo cp /opt/server-monitor/server-monitor.service /etc/systemd/system/
-sudo systemctl daemon-reload && sudo systemctl enable --now server-monitor
-journalctl -u server-monitor -f               # watch it
+git clone https://github.com/reilloc1990/server-monitor
+cd server-monitor
+sudo ./install.sh        # asks for each key/webhook (hidden input), installs and starts the service
 ```
+Update later: `cd server-monitor && git pull && sudo ./install.sh` (keeps your settings).
+Watch it: `journalctl -u server-monitor -f`. Change settings: `sudo nano /opt/server-monitor/.env && sudo systemctl restart server-monitor`.
 
 ## Manual runs
 ```
@@ -41,7 +39,7 @@ python3 monitor.py --once   # one poll
 | `OFFLINE_GRACE_POLLS` | Default 1 |
 | `HYDRA_UP_POWER` | Hydra `powerStatus.value`s that mean "up". Default `on,powered_on,running,online` |
 | `FETCH_ERROR_POLLS` | Default 3 |
-| `HEARTBEAT_HOURS` | Default 24 (0 turns it off) |
+| `CHECKIN_TIME`, `CHECKIN_TZ` | Fleet check-in time, default 08:00 America/New_York. Also posted on every start. Empty CHECKIN_TIME turns it off |
 
 ## Notes
 - Vast fields confirmed against live data (offline test on tc384-00002, 2026-12-15).
