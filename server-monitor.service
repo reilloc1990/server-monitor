@@ -1,0 +1,17 @@
+[Unit]
+Description=Vast/Hydra fleet monitor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=monitor
+WorkingDirectory=/opt/server-monitor
+EnvironmentFile=/opt/server-monitor/.env
+Environment=STATE_FILE=/opt/server-monitor/monitor_state.json
+ExecStart=/usr/bin/python3 /opt/server-monitor/monitor.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
