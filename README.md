@@ -45,4 +45,4 @@ python3 monitor.py --once   # one poll
 
 ## Notes
 - Vast fields confirmed against live data (offline test on tc384-00002, 2026-12-15).
-- Hydra uses `GET /api/v1/servers` (fields `powerStatus`, `status`, `isHealthy`, `diagnosticLogs`) from Brokkr's OpenAPI spec. The power values still need confirming against live data.
+- Hydra uses `GET /api/v1/servers` (fields `powerStatus`, `status`, `isHealthy`, `diagnosticLogs`) from Brokkr's OpenAPI spec. Confirmed live 2026-12-15: a running server reports `powerStatus.value` = "Running". Hydra nickname (e.g. TC192-00008) matches the Vast hostname, which is how pass-through machines are linked in alerts.

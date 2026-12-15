@@ -46,7 +46,10 @@ def http_json(url, headers=None, data=None, timeout=30, retries=3):
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 body = r.read()
-                return json.loads(body) if body else None
+                try:
+                    return json.loads(body) if body else None
+                except ValueError:  # e.g. Slack webhooks answer plain "ok"
+                    return body.decode(errors="replace")
         except urllib.error.HTTPError as e:
             # Back off on rate limits and server errors, then retry.
             if attempt < retries and (e.code == 429 or e.code >= 500):
@@ -181,8 +184,15 @@ def platform_of(k):
     return "Vast" + (f" [{k.split(':')[1]}]" if k.startswith("vast:") else "") if k.startswith("vast:") else "Hydra"
 
 
+def short_name(label):
+    return str(label).split(" (")[0].strip().lower()
+
+
 def poll(state):
     seen, errors = collect()
+    # Same physical box on both platforms? (Hydra nickname == Vast hostname)
+    on_hydra = {short_name(v[2]) for k, v in seen.items() if k.startswith("hydra:")}
+    on_vast = {short_name(v[2]) for k, v in seen.items() if k.startswith("vast:")}
     machines = state["machines"]
     first_run = not machines
 
@@ -215,6 +225,11 @@ def poll(state):
         prev = machines.get(k, {"online": True, "verified": verified, "offline_polls": 0,
                                 "alerted_offline": False, "label": label})
         where = platform_of(k)
+        n = short_name(label)
+        if k.startswith("vast:") and n in on_hydra:
+            where += ", also on Hydra"
+        elif k.startswith("hydra:") and n in on_vast:
+            where += ", passed through to Vast"
         prev["label"] = label
         prev["offline_polls"] = 0 if online else prev.get("offline_polls", 0) + 1
 
