@@ -264,7 +264,11 @@ def poll(state):
         down = [m["label"] for m in machines.values() if not m.get("online")]
         dv = [m["label"] for m in machines.values() if m.get("verified") is False]
         errs = [f"{m['label']}: {m['vm_error']}" for m in machines.values() if m.get("vm_error")]
-        send_alert(f":heartbeat: Monitor running. {len(machines)} machines tracked, "
+        hyd = {short_name(m["label"]) for k, m in machines.items() if k.startswith("hydra:")}
+        vst = {short_name(m["label"]) for k, m in machines.items() if k.startswith("vast:")}
+        fleet = len(hyd | vst)
+        send_alert(f":heartbeat: Monitor running. {fleet} servers in the fleet "
+                   f"({len(hyd & vst)} also listed on Vast), "
                    f"{len(down)} offline, {len(dv)} not verified, {len(errs)} with errors."
                    + (f"\nOffline: {', '.join(down)}" if down else "")
                    + (f"\nNot verified: {', '.join(dv)}" if dv else "")
