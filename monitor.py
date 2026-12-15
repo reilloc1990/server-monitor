@@ -10,6 +10,7 @@ Standard library only. Run:  python3 monitor.py            (loop forever)
                              python3 monitor.py --dump     (print raw API data, no alerts)
 """
 import json
+import re
 import os
 import sys
 import time
@@ -85,12 +86,13 @@ def vast_status(m):
         online = float(m["timeout"]) < VAST_OFFLINE_AFTER_S
     if m.get("online") is False:
         online = False
-    label = f"{m.get('hostname') or m.get('id')} ({m.get('num_gpus', '?')}x {m.get('gpu_name', '?')})"
+    label = serial_of(m.get("hostname") or f"Vast machine {m.get('id')}")
     raw = verification or "unknown"
     if m.get("timeout"):
         raw += f", last check-in {int(float(m['timeout']))}s ago"
     return online, verified, label, raw, {"gpus": m.get("num_gpus"),
-                                          "vm_error": m.get("vm_error_msg") or None}
+                                          "vm_error": m.get("vm_error_msg") or None,
+                                          "desc": f"{m.get('num_gpus', '?')}x {m.get('gpu_name', '?')}"}
 
 
 # ---------------------------------------------------------------- Hydra
@@ -119,7 +121,7 @@ def hydra_status(s):
     online = (power in HYDRA_UP_POWER) if power else True
     name = (s.get("dcim") or {}).get("nickname") or s.get("name") or s.get("id")
     gpu = ((s.get("specs") or {}).get("gpu") or {})
-    label = f"{name} ({gpu.get('count', '?')}x {gpu.get('model', '?')})"
+    label = serial_of(name)
     diag = s.get("diagnosticLogs") or {}
     problem = None
     if s.get("isHealthy") is False:
@@ -127,13 +129,21 @@ def hydra_status(s):
     elif diag.get("level") == "fail":
         problem = "open diagnostic failure report"
     return online, None, label, f"power: {power or 'unknown'}, status: {status or 'unknown'}", \
-        {"gpus": gpu.get("count"), "vm_error": problem}
+        {"gpus": gpu.get("count"), "vm_error": problem,
+         "desc": f"{gpu.get('model') or '?'}".replace("NVIDIA ", "")}
 
 
 # ---------------------------------------------------------------- alerts
+def serial_of(name):
+    """Terra serials look like TC192-00008; normalise case so both platforms match."""
+    n = str(name).strip()
+    return n.upper() if re.match(r"(?i)^tc\d+-\d+$", n) else n
+
+
 def send_alert(text):
-    log("ALERT " + text)
-    for env, payload in (("SLACK_WEBHOOK_URL", {"text": text}),
+    """text uses **bold** (Discord markdown); converted to *bold* for Slack."""
+    log("ALERT " + text.replace("\n", " | "))
+    for env, payload in (("SLACK_WEBHOOK_URL", {"text": re.sub(r"\*\*(.+?)\*\*", r"*\1*", text)}),
                          ("DISCORD_WEBHOOK_URL", {"content": text[:2000]})):
         url = os.environ.get(env)
         if not url:
@@ -181,11 +191,15 @@ def save_state(state):
 
 
 def platform_of(k):
-    return "Vast" + (f" [{k.split(':')[1]}]" if k.startswith("vast:") else "") if k.startswith("vast:") else "Hydra"
+    return f"Vast ({k.split(':')[1]} pool)" if k.startswith("vast:") else "Hydra"
 
 
 def short_name(label):
-    return str(label).split(" (")[0].strip().lower()
+    return serial_of(label).lower()
+
+
+def alert(emoji, serial, what, *details):
+    send_alert(f"{emoji} **{serial}** {what}\n" + " · ".join(d for d in details if d))
 
 
 def poll(state):
@@ -203,13 +217,13 @@ def poll(state):
         e = fe.get(src) if isinstance(fe.get(src), dict) else {"count": 0, "alerted": False}
         e["count"] += 1
         if e["count"] >= FETCH_ERROR_POLLS and not e["alerted"]:
-            send_alert(f":warning: Monitor can't reach {err}")
+            send_alert(f"⚠️ **Monitor can't reach {err.split(':')[0]}**\n{err.split(':', 1)[1].strip()}")
             e["alerted"] = True
         fe[src] = e
     for src in list(fe):
         if not any(x.split(":")[0] == src for x in errors):
             if isinstance(fe[src], dict) and fe[src].get("alerted"):
-                send_alert(f":white_check_mark: Monitor reconnected to {src}")
+                send_alert(f"✅ **Monitor reconnected to {src}**")
             del fe[src]
     failed_sources = {e.split(":")[0] for e in errors}
 
@@ -221,7 +235,7 @@ def poll(state):
                        {"gpus": prev.get("gpus"), "vm_error": prev.get("vm_error")})
 
     for k, (online, verified, label, raw, extra) in seen.items():
-        gpus, vm_error = extra.get("gpus"), extra.get("vm_error")
+        gpus, vm_error, desc = extra.get("gpus"), extra.get("vm_error"), extra.get("desc")
         prev = machines.get(k, {"online": True, "verified": verified, "offline_polls": 0,
                                 "alerted_offline": False, "label": label})
         where = platform_of(k)
@@ -230,29 +244,31 @@ def poll(state):
             where += ", also on Hydra"
         elif k.startswith("hydra:") and n in on_vast:
             where += ", passed through to Vast"
+        desc = desc or prev.get("desc")
+        prev["desc"] = desc
         prev["label"] = label
         prev["offline_polls"] = 0 if online else prev.get("offline_polls", 0) + 1
 
         if not online and prev["offline_polls"] >= OFFLINE_GRACE_POLLS and not prev["alerted_offline"]:
             if not first_run:
-                send_alert(f":red_circle: OFFLINE on {where}: {label} ({raw})")
+                alert("🔴", label, "is OFFLINE", where, desc, raw)
             prev["alerted_offline"] = True
         elif online and prev["alerted_offline"]:
-            send_alert(f":large_green_circle: Back ONLINE on {where}: {label}")
+            alert("🟢", label, "is back ONLINE", where, desc)
             prev["alerted_offline"] = False
 
         if verified is False and prev.get("verified") is not False and not first_run:
-            send_alert(f":large_orange_circle: DEVERIFIED on {where}: {label} (verification: {raw})")
+            alert("🟠", label, "was DEVERIFIED", where, desc, raw)
         elif verified is True and prev.get("verified") is False:
-            send_alert(f":large_green_circle: Re-verified on {where}: {label}")
+            alert("🟢", label, "is verified again", where, desc)
         if gpus is not None and prev.get("gpus") and gpus < prev["gpus"] and not first_run:
-            send_alert(f":large_orange_circle: GPU COUNT DROPPED on {where}: {label} now shows {gpus} GPUs (was {prev['gpus']})")
+            alert("🟠", label, f"GPU COUNT DROPPED to {gpus} (was {prev['gpus']})", where, desc)
         if gpus is not None:
             prev["gpus"] = gpus
         if online and vm_error and vm_error != prev.get("vm_error") and not first_run:
-            send_alert(f":large_orange_circle: ERROR on {where}: {label}: {vm_error}")
+            alert("🟠", label, "has an ERROR", where, desc, vm_error)
         elif online and not vm_error and prev.get("vm_error"):
-            send_alert(f":large_green_circle: Error cleared on {where}: {label}")
+            alert("🟢", label, "error cleared", where, desc)
         if online:
             prev["vm_error"] = vm_error
         prev["verified"] = verified
@@ -261,18 +277,22 @@ def poll(state):
 
     # Daily "I'm alive" summary so a dead monitor is noticed.
     if HEARTBEAT_HOURS and time.time() - state.get("last_heartbeat", 0) > HEARTBEAT_HOURS * 3600:
-        down = [m["label"] for m in machines.values() if not m.get("online")]
-        dv = [m["label"] for m in machines.values() if m.get("verified") is False]
-        errs = [f"{m['label']}: {m['vm_error']}" for m in machines.values() if m.get("vm_error")]
-        hyd = {short_name(m["label"]) for k, m in machines.items() if k.startswith("hydra:")}
-        vst = {short_name(m["label"]) for k, m in machines.items() if k.startswith("vast:")}
-        fleet = len(hyd | vst)
-        send_alert(f":heartbeat: Monitor running. {fleet} servers in the fleet "
-                   f"({len(hyd & vst)} also listed on Vast), "
-                   f"{len(down)} offline, {len(dv)} not verified, {len(errs)} with errors."
-                   + (f"\nOffline: {', '.join(down)}" if down else "")
-                   + (f"\nNot verified: {', '.join(dv)}" if dv else "")
-                   + ("\nErrors:\n• " + "\n• ".join(errs) if errs else ""))
+        hyd = {serial_of(m["label"]) for k, m in machines.items() if k.startswith("hydra:")}
+        vst = {serial_of(m["label"]) for k, m in machines.items() if k.startswith("vast:")}
+        issues = {}  # serial -> list of problems
+        for k, m in machines.items():
+            src = "Vast" if k.startswith("vast:") else "Hydra"
+            p = issues.setdefault(serial_of(m["label"]), [])
+            if not m.get("online"):
+                p.append(f"offline on {src}")
+            if m.get("verified") is False:
+                p.append(f"not verified on {src}")
+            if m.get("vm_error"):
+                p.append(f"{src}: {m['vm_error']}")
+        bad = {sn: p for sn, p in issues.items() if p}
+        lines = [f"• **{sn}**: " + "; ".join(p) for sn, p in sorted(bad.items())]
+        send_alert(f"💓 **Fleet check-in**: {len(hyd | vst)} servers ({len(hyd & vst)} also on Vast). "
+                   + (f"{len(bad)} need attention:\n" + "\n".join(lines) if bad else "All healthy."))
         state["last_heartbeat"] = time.time()
     log(f"poll ok: {len(seen)} machines, {len(errors)} errors")
 
