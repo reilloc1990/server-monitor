@@ -30,6 +30,10 @@ FETCH_ERROR_POLLS = int(os.environ.get("FETCH_ERROR_POLLS", "3"))
 # Fleet check-in: posted on startup, then daily at this local time ("" turns it off).
 CHECKIN_TIME = os.environ.get("CHECKIN_TIME", "08:00")
 CHECKIN_TZ = os.environ.get("CHECKIN_TZ", "America/New_York")
+# Hydra "failed latest GPU validation" alerts (off: they don't affect rentals).
+HYDRA_VALIDATION_ALERTS = os.environ.get("HYDRA_VALIDATION_ALERTS", "0") == "1"
+# Vast errors matching this are config problems: alert even if the machine is rented.
+URGENT_ERROR_RE = re.compile(os.environ.get("URGENT_ERROR_RE", r"IOMMU|DRM|Modeset|config"), re.I)
 
 VAST_URL = "https://console.vast.ai/api/v0/machines/"
 HYDRA_BASE = os.environ.get("HYDRA_BASE", "https://brokkr.hydrahost.com/api/v1")
@@ -95,7 +99,10 @@ def vast_status(m):
         raw += f", last check-in {int(float(m['timeout']))}s ago"
     return online, verified, label, raw, {"gpus": m.get("num_gpus"),
                                           "vm_error": m.get("vm_error_msg") or None,
-                                          "desc": f"{m.get('num_gpus', '?')}x {m.get('gpu_name', '?')}"}
+                                          "desc": f"{m.get('num_gpus', '?')}x {m.get('gpu_name', '?')}",
+                                          "rented": (m.get("current_rentals_running") or 0) > 0,
+                                          "gpus_rented": sum(1 for t in (m.get("gpu_occupancy") or "").split()
+                                                             if t.lower() != "x")}
 
 
 # ---------------------------------------------------------------- Hydra
@@ -127,7 +134,7 @@ def hydra_status(s):
     label = serial_of(name)
     diag = s.get("diagnosticLogs") or {}
     problem = None
-    if s.get("isHealthy") is False:
+    if s.get("isHealthy") is False and HYDRA_VALIDATION_ALERTS:
         problem = "failed latest GPU validation"
     elif diag.get("level") == "fail":
         problem = "open diagnostic failure report"
@@ -137,6 +144,28 @@ def hydra_status(s):
 
 
 # ---------------------------------------------------------------- alerts
+SERIAL_RE = re.compile(r"^TC\d+-\d+$")
+
+
+def rental_line(state):
+    samples = state.get("vast_samples") or []
+    if not samples:
+        return ""
+    _, rm, tm, rg, tg = samples[-1]
+    hours = (samples[-1][0] - samples[0][0]) / 3600
+    mpct = 100 * sum(x[1] for x in samples) / max(1, sum(x[2] for x in samples))
+    gpct = 100 * sum(x[3] for x in samples) / max(1, sum(x[4] for x in samples))
+    span = ("Last 24h" if hours >= 23 else f"Last {hours:.0f}h (monitor restarted, so less than 24h of data)"
+            if hours >= 1 else "Just started, so no history yet")
+    return (f"📊 **Vast rentals**: {rm} of {tm} machines rented now ({rg} of {tg} GPUs). "
+            f"{span}: machines rented {mpct:.0f}% of the time, GPUs {gpct:.0f}%.")
+
+
+def _dur(sec):
+    h = int(sec // 3600)
+    return f"{h // 24}d {h % 24}h" if h >= 24 else f"{h}h {int(sec % 3600 // 60)}m"
+
+
 def serial_of(name):
     """Terra serials look like TC192-00008; normalise case so both platforms match."""
     n = str(name).strip()
@@ -282,20 +311,47 @@ def poll(state):
             alert("🟠", label, f"GPU COUNT DROPPED to {gpus} (was {prev['gpus']})", where, desc)
         if gpus is not None:
             prev["gpus"] = gpus
-        if online and vm_error and vm_error != prev.get("vm_error") and not first_run:
-            alert("🟠", label, "has an ERROR", where, desc, vm_error)
-        elif online and not vm_error and prev.get("vm_error"):
-            alert("🟢", label, "error cleared", where, desc)
+        rented = extra.get("rented")
+        if rented and not prev.get("rented_since"):
+            prev["rented_since"] = time.time()
+        elif not rented:
+            prev["rented_since"] = None
+        prev["rented"] = rented
         if online:
+            if vm_error and (vm_error != prev.get("vm_error") or not prev.get("error_alerted")):
+                # A rented machine is clearly running, so a non-config error is probably
+                # stale: hold it and re-check when the rental ends (listed in the check-in).
+                if rented and not URGENT_ERROR_RE.search(vm_error):
+                    prev["error_alerted"] = False
+                elif vm_error != prev.get("vm_error") or prev.get("vm_error_seen_rented"):
+                    if not first_run:
+                        why = " (still there after the rental ended)" if prev.get("vm_error_seen_rented") else ""
+                        alert("🟠", label, "has an ERROR" + why, where, desc, vm_error)
+                    prev["error_alerted"] = True
+                prev["vm_error_seen_rented"] = bool(rented and not URGENT_ERROR_RE.search(vm_error))
+            elif not vm_error and prev.get("vm_error"):
+                if prev.get("error_alerted"):
+                    alert("🟢", label, "error cleared", where, desc)
+                prev["error_alerted"] = False
+                prev["vm_error_seen_rented"] = False
             prev["vm_error"] = vm_error
         prev["verified"] = verified
         prev["online"] = online
         machines[k] = prev
 
+    # Vast rental sample for the check-in (Terra-serial machines only).
+    vm = [(v[2], v[4]) for k, v in seen.items() if k.startswith("vast:") and SERIAL_RE.match(v[2])]
+    if vm:
+        samples = state.setdefault("vast_samples", [])
+        samples.append([time.time(), sum(1 for _, e in vm if e.get("rented")), len(vm),
+                        sum(e.get("gpus_rented") or 0 for _, e in vm), sum(e.get("gpus") or 0 for _, e in vm)])
+        cutoff = time.time() - 24 * 3600
+        state["vast_samples"] = [x for x in samples if x[0] >= cutoff]
+
     if checkin_due(state):
         hyd = {serial_of(m["label"]) for k, m in machines.items() if k.startswith("hydra:")}
         vst = {serial_of(m["label"]) for k, m in machines.items() if k.startswith("vast:")}
-        issues = {}  # serial -> list of problems
+        issues, watch = {}, []  # serial -> list of problems; stale-looking errors
         for k, m in machines.items():
             src = "Vast" if k.startswith("vast:") else "Hydra"
             p = issues.setdefault(serial_of(m["label"]), [])
@@ -303,12 +359,22 @@ def poll(state):
                 p.append(f"offline on {src}")
             if m.get("verified") is False:
                 p.append(f"not verified on {src}")
-            if m.get("vm_error"):
+            if m.get("vm_error") and m.get("vm_error_seen_rented") and m.get("rented"):
+                since = m.get("rented_since")
+                watch.append(f"• **{serial_of(m['label'])}**: {m['vm_error']} "
+                             f"(rented{' for ' + _dur(time.time() - since) if since and time.time() - since > 600 else ''}; "
+                             f"I'll alert if it's still there when the rental ends)")
+            elif m.get("vm_error"):
                 p.append(f"{src}: {m['vm_error']}")
         bad = {sn: p for sn, p in issues.items() if p}
         lines = [f"• **{sn}**: " + "; ".join(p) for sn, p in sorted(bad.items())]
-        send_alert(f"💓 **Fleet check-in**: {len(hyd | vst)} servers ({len(hyd & vst)} also on Vast). "
-                   + (f"{len(bad)} need attention:\n" + "\n".join(lines) if bad else "All healthy."))
+        msg = (f"💓 **Fleet check-in**: {len(hyd | vst)} servers ({len(hyd & vst)} also on Vast). "
+               + (f"{len(bad)} need attention:\n" + "\n".join(lines) if bad else "All healthy."))
+        if watch:
+            msg += ("\n\n👀 **Errors on rented machines** (probably stale, since a renter is running on them):\n"
+                    + "\n".join(sorted(watch)))
+        rl = rental_line(state)
+        send_alert(msg + ("\n\n" + rl if rl else ""))
         state["last_checkin"] = datetime.now(ZoneInfo(CHECKIN_TZ)).isoformat()
     log(f"poll ok: {len(seen)} machines, {len(errors)} errors")
 

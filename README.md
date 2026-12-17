@@ -4,10 +4,10 @@ Polls every Vast account and Hydra Host (Brokkr) once a minute and posts to Slac
 - 🔴 goes **offline**: Vast has had no check-in for 90 s, Hydra power is not on, or it disappears from the API
 - 🟠 is **deverified** (or otherwise loses "verified") on Vast
 - 🟠 shows a **GPU count drop**
-- 🟠 reports an **error**: a Vast VM error, a failed Hydra GPU validation, or a failed Hydra diagnostic report
+- 🟠 reports an **error**: a Vast VM error or a failed Hydra diagnostic report. Config errors (IOMMU/DRM) alert right away; other Vast errors on a machine that is rented are held (the renter proves it runs) and alerted only if still there when the rental ends. Hydra GPU-validation alerts are off by default (`HYDRA_VALIDATION_ALERTS=1` turns them on)
 - 🟢 **recovers** from any of the above
 - ⚠️ the monitor can't reach an account's API 3 polls in a row (rate limits are retried first)
-- 💓 fleet check-in at 8 AM Eastern daily and on every start: the servers needing attention, by serial, so a dead monitor gets noticed
+- 💓 fleet check-in at 8 AM Eastern daily and on every start: servers needing attention by serial, errors being watched on rented machines, and Vast rentals (X of Y machines rented now, % rented over the last 24 h)
 
 Standard-library Python 3 only. No pip install needed.
 
