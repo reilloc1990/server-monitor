@@ -101,6 +101,7 @@ def vast_status(m):
                                           "vm_error": m.get("vm_error_msg") or None,
                                           "desc": f"{m.get('num_gpus', '?')}x {m.get('gpu_name', '?')}",
                                           "rented": (m.get("current_rentals_running") or 0) > 0,
+                                          "listed": m.get("listed"),
                                           "gpus_rented": sum(1 for t in (m.get("gpu_occupancy") or "").split()
                                                              if t.lower() != "x")}
 
@@ -277,7 +278,7 @@ def poll(state):
     for k, prev in machines.items():
         src = "Vast account " + k.split(":")[1] if k.startswith("vast:") else "Hydra"
         if k not in seen and src not in failed_sources:
-            seen[k] = (False, prev.get("verified"), prev["label"], "missing from API",
+            seen[k] = (False, prev.get("verified"), prev["label"], "GONE",
                        {"gpus": prev.get("gpus"), "vm_error": prev.get("vm_error")})
 
     for k, (online, verified, label, raw, extra) in seen.items():
@@ -297,7 +298,11 @@ def poll(state):
 
         if not online and prev["offline_polls"] >= OFFLINE_GRACE_POLLS and not prev["alerted_offline"]:
             if not first_run:
-                alert("🔴", label, "is OFFLINE", where, desc, raw)
+                if raw == "GONE":
+                    alert("🔴", label, f"DISAPPEARED from {where.split(' (')[0].split(',')[0]}", where, desc,
+                          "no longer returned by the API (removed from the account or platform)")
+                else:
+                    alert("🔴", label, "is OFFLINE", where, desc, raw)
             prev["alerted_offline"] = True
         elif online and prev["alerted_offline"]:
             alert("🟢", label, "is back ONLINE", where, desc)
@@ -317,6 +322,13 @@ def poll(state):
         elif not rented:
             prev["rented_since"] = None
         prev["rented"] = rented
+        listed = extra.get("listed")
+        if listed is False and prev.get("listed") is True and online and not first_run:
+            alert("🟠", label, "was UNLISTED from Vast", where, desc, "still in the account but no longer offered for rent")
+        elif listed is True and prev.get("listed") is False:
+            alert("🟢", label, "is listed on Vast again", where, desc)
+        if listed is not None:
+            prev["listed"] = listed
         if online:
             if vm_error and (vm_error != prev.get("vm_error") or not prev.get("error_alerted")):
                 # A rented machine is clearly running, so a non-config error is probably
@@ -359,6 +371,8 @@ def poll(state):
                 p.append(f"offline on {src}")
             if m.get("verified") is False:
                 p.append(f"not verified on {src}")
+            if m.get("listed") is False:
+                p.append("unlisted on Vast")
             if m.get("vm_error") and m.get("vm_error_seen_rented") and m.get("rented"):
                 since = m.get("rented_since")
                 watch.append(f"• **{serial_of(m['label'])}**: {m['vm_error']} "

@@ -1,7 +1,8 @@
 # Server monitor (Vast + Hydra)
 
 Polls every Vast account and Hydra Host (Brokkr) once a minute and posts to Slack and Discord when a machine:
-- 🔴 goes **offline**: Vast has had no check-in for 90 s, Hydra power is not on, or it disappears from the API
+- 🔴 goes **offline** (Vast: no check-in for 90 s; Hydra: power not on) or **disappears** from a platform's API
+- 🟠 is **unlisted** on Vast (still in the account, no longer offered for rent)
 - 🟠 is **deverified** (or otherwise loses "verified") on Vast
 - 🟠 shows a **GPU count drop**
 - 🟠 reports an **error**: a Vast VM error or a failed Hydra diagnostic report. Config errors (IOMMU/DRM) alert right away; other Vast errors on a machine that is rented are held (the renter proves it runs) and alerted only if still there when the rental ends. Hydra GPU-validation alerts are off by default (`HYDRA_VALIDATION_ALERTS=1` turns them on)
