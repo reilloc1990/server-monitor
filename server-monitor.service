@@ -9,7 +9,7 @@ User=monitor
 WorkingDirectory=/opt/server-monitor
 EnvironmentFile=/opt/server-monitor/.env
 Environment=STATE_FILE=/opt/server-monitor/monitor_state.json
-ExecStart=/usr/bin/python3 /opt/server-monitor/monitor.py
+ExecStart=/opt/server-monitor/venv/bin/python /opt/server-monitor/monitor.py
 Restart=always
 RestartSec=10
 

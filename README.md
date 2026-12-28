@@ -27,6 +27,17 @@ sudo ./install.sh        # asks for each key/webhook (hidden input), installs an
 Update later: `cd server-monitor && git pull && sudo ./install.sh` (keeps your settings).
 Watch it: `journalctl -u server-monitor -f`. Change settings: `sudo nano /opt/server-monitor/.env && sudo systemctl restart server-monitor`.
 
+## AI fix advisor
+When an error alert fires (VM error, Vast self-test failure, rental ended with errors, hidden from search,
+deverified, running hot, renter report, GPU count drop), the monitor asks Claude for a fix plan and posts it
+as a follow-up: **likely cause, fix steps with commands, renter impact, priority**. It runs in the background,
+so alerts are never delayed, and each server/problem pair is analysed at most once a day.
+
+- Turn on: put a Claude API key in `ANTHROPIC_API_KEY` in `.env` (create one at https://platform.claude.com, under API keys). Blank = off.
+- Ask on demand: `sudo -u monitor bash -c 'set -a; . /opt/server-monitor/.env; /opt/server-monitor/venv/bin/python /opt/server-monitor/monitor.py --advise TC192-00012'`
+- Data sent to Claude: the alert text, recent alerts for that server, and hardware/status fields from Vast and Hydra. No IP addresses, SSH keys, emails or API keys.
+- Settings: `ADVISOR_MODEL` (default `claude-opus-5-6`, which needs 30-day data retention on the API org), `ADVISOR_EFFORT` (default `high`), `ADVISOR_COOLDOWN_H` (default 24), `ADVISOR_WEB_SEARCH` (default 1: lets Claude look up Vast/NVIDIA docs).
+
 ## Manual runs
 ```
 set -a; . ./.env; set +a

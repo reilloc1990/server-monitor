@@ -20,6 +20,8 @@ import urllib.error
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
+import advisor
+
 POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "60"))
 # A machine must look offline this many polls in a row before we alert.
 OFFLINE_GRACE_POLLS = int(os.environ.get("OFFLINE_GRACE_POLLS", "1"))
@@ -91,6 +93,19 @@ def vast_fetch(key):
     return data.get("machines", data) if isinstance(data, dict) else data
 
 
+# Latest raw platform data per serial, handed to the AI advisor (no IPs, keys or emails).
+RAW = {}
+VAST_FIELDS = ("hostname", "gpu_name", "num_gpus", "gpu_ram", "gpu_max_cur_temp", "driver_version",
+               "cuda_max_good", "kernel_version", "ubuntu_version", "mobo_name", "cpu_name", "pci_gen",
+               "pcie_bw", "gpu_lanes", "disk_name", "disk_space", "avail_disk_space", "inet_up", "inet_down",
+               "verification", "listed", "timeout", "reliability2", "num_reports", "num_recent_reports",
+               "error_description", "vm_error_msg", "vm_error_level", "vms_enabled", "machine_notices",
+               "machine_maintenance", "current_rentals_running", "current_rentals_on_demand",
+               "gpu_occupancy", "listed_gpu_cost", "min_bid_price", "earn_hour", "end_date")
+HYDRA_FIELDS = ("name", "status", "powerStatus", "isHealthy", "diagnosticLogs", "specs", "deviceModel",
+                "zoneName", "ecoMode", "liveOs", "updatedAt")
+
+
 def vast_status(m):
     """Return (online: bool, verified: bool|None, label) for one Vast machine.
 
@@ -107,6 +122,7 @@ def vast_status(m):
     if m.get("online") is False:
         online = False
     label = serial_of(m.get("hostname") or f"Vast machine {m.get('id')}")
+    RAW.setdefault(label, {})["vast"] = {k: m.get(k) for k in VAST_FIELDS}
     raw = verification or "unknown"
     if m.get("timeout"):
         raw += f", last check-in {int(float(m['timeout']))}s ago"
@@ -151,6 +167,7 @@ def hydra_status(s):
     name = (s.get("dcim") or {}).get("nickname") or s.get("name") or s.get("id")
     gpu = ((s.get("specs") or {}).get("gpu") or {})
     label = serial_of(name)
+    RAW.setdefault(label, {})["hydra"] = {k: s.get(k) for k in HYDRA_FIELDS}
     diag = s.get("diagnosticLogs") or {}
     problem = None
     if s.get("isHealthy") is False and HYDRA_VALIDATION_ALERTS:
@@ -262,8 +279,25 @@ def short_name(label):
     return serial_of(label).lower()
 
 
+# Alerts that get an AI fix suggestion as a follow-up.
+ADVISE_ON = ("ERROR", "SELF-TEST", "RENTAL ENDED with errors", "HIDDEN", "DEVERIFIED", "RUNNING HOT",
+             "RENTER REPORT", "GPU COUNT DROPPED")
+HISTORY = {}  # serial -> recent alert lines, for the advisor's context
+
+
 def alert(emoji, serial, what, *details):
-    send_alert(f"{emoji} **{serial}** {what}\n" + " · ".join(d for d in details if d))
+    text = f"{emoji} **{serial}** {what}\n" + " · ".join(d for d in details if d)
+    send_alert(text)
+    h = HISTORY.setdefault(serial, [])
+    h.append(f"{datetime.now(timezone.utc):%Y-%m-%d %H:%MZ} {what} | " + " · ".join(d for d in details if d))
+    del h[:-15]
+    if any(w in what for w in ADVISE_ON):
+        advisor.request(serial, what + " " + " ".join(str(d) for d in details if d), text,
+                        advisor_context(serial))
+
+
+def advisor_context(serial):
+    return {"serial": serial, "platforms": RAW.get(serial, {}), "recent_alerts": HISTORY.get(serial, [])}
 
 
 # ---------------------------------------------------------------- Vast rental health
@@ -593,6 +627,24 @@ def main():
         print("== Hydra")
         print(json.dumps(hydra_fetch(), indent=1)[:20000])
         return
+    if "--advise" in sys.argv:
+        serial = serial_of(sys.argv[sys.argv.index("--advise") + 1])
+        collect()
+        if serial not in RAW:
+            print(f"{serial} not found on Vast or Hydra")
+            return
+        if not advisor.enabled():
+            print("Advisor is off: set ANTHROPIC_API_KEY and install the anthropic package (install.sh does).")
+            return
+        ctx = advisor_context(serial)
+        v = ctx["platforms"].get("vast") or {}
+        h = ctx["platforms"].get("hydra") or {}
+        problem = "; ".join(str(x) for x in (v.get("error_description"), v.get("vm_error_msg"),
+                                              (h.get("diagnosticLogs") or {}).get("level")) if x)
+        print(advisor.ask(f"Manual check of {serial}. Reported problems: {problem or 'none reported'}", ctx))
+        return
+    if advisor.start(send_alert):
+        log(f"AI advisor on ({advisor.MODEL})")
     state = load_state()
     state["started"] = False  # post a check-in on every (re)start
     while True:

@@ -16,24 +16,32 @@ command -v systemctl >/dev/null || { echo "This script needs systemd."; exit 1; 
 id monitor >/dev/null 2>&1 || useradd -r -s /usr/sbin/nologin monitor
 
 mkdir -p "$DEST"
-install -m 644 "$SRC/monitor.py" "$SRC/README.md" "$SRC/.env.example" "$DEST/"
+install -m 644 "$SRC/monitor.py" "$SRC/advisor.py" "$SRC/README.md" "$SRC/.env.example" "$DEST/"
 
-# First install: ask for each secret (input is hidden) and write .env.
-if [ ! -f "$DEST/.env" ]; then
-  echo "First-time setup. Paste each value and press Enter (input is hidden; leave blank to skip)."
-  umask 077
-  : > "$DEST/.env"
-  while IFS= read -r line; do
-    case "$line" in
-      ""|\#*) echo "$line" >> "$DEST/.env" ;;
-      *=)
-        name="${line%=}"
-        read -r -s -p "  $name: " val < /dev/tty; echo
-        echo "$name=$val" >> "$DEST/.env" ;;
-      *) echo "$line" >> "$DEST/.env" ;;
-    esac
-  done < "$SRC/.env.example"
+# Python environment with the Anthropic SDK, for the AI fix advisor.
+if [ ! -x "$DEST/venv/bin/python" ]; then
+  python3 -m venv "$DEST/venv" 2>/dev/null || {
+    echo "Installing python3-venv..."; apt-get install -y python3-venv >/dev/null && python3 -m venv "$DEST/venv"; }
 fi
+"$DEST/venv/bin/pip" install -q --upgrade anthropic
+
+# Ask for each setting that .env doesn't have yet (input is hidden). On first install
+# that is all of them; on an update, only newly added ones.
+umask 077
+touch "$DEST/.env"
+asked=0
+while IFS= read -r line; do
+  case "$line" in
+    *=)
+      name="${line%=}"
+      if ! grep -q "^$name=" "$DEST/.env"; then
+        [ $asked -eq 0 ] && echo "Paste each value and press Enter (input is hidden; leave blank to skip)."
+        asked=1
+        read -r -s -p "  $name: " val < /dev/tty; echo
+        echo "$name=$val" >> "$DEST/.env"
+      fi ;;
+  esac
+done < "$SRC/.env.example"
 chown -R monitor: "$DEST"
 chmod 600 "$DEST/.env"
 
