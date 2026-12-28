@@ -7,6 +7,11 @@ Polls every Vast account and Hydra Host (Brokkr) once a minute and posts to Slac
 - 🟠 shows a **GPU count drop**
 - 🟠 reports an **error**: a Vast VM error or a failed Hydra diagnostic report. Config errors (IOMMU/DRM) alert right away; other Vast errors on a machine that is rented are held (the renter proves it runs) and alerted only if still there when the rental ends. Hydra GPU-validation alerts are off by default (`HYDRA_VALIDATION_ALERTS=1` turns them on)
 - 🟢 **recovers** from any of the above
+- ⚪/🟠 a **rental ends** on Vast: reported ~3 min later with the likely cause (self-test error, VM error, renter report, deverified, offline, overheating) or "no errors reported". Vast gives no reason for a rental ending, so the cause is inferred from what the machine shows at that moment
+- 🟠 fails a **Vast self-test** (e.g. bandwidth test, "failed to inject CDI devices") or gets a **renter report**
+- 🔴 is **hidden from Vast search**: listed with free GPUs but missing from the marketplace for 15 min
+- 💲 is **priced under market**: per-GPU price more than 10% below the median of other verified on-demand listings of the same GPU model (checked every 10 min)
+- 🌡️ **runs hot**: hottest GPU over 81°C for 2 checks in a row (clears below 78°C)
 - ⚠️ the monitor can't reach an account's API 3 polls in a row (rate limits are retried first)
 - 💓 fleet check-in at 8 AM Eastern daily and on every start: servers needing attention by serial, errors being watched on rented machines, and Vast rentals (X of Y machines rented now, % rented over the last 24 h)
 
@@ -39,6 +44,11 @@ python3 monitor.py --once   # one poll
 | `VAST_OFFLINE_AFTER_S` | Default 90. Vast's `timeout` field is seconds since the machine last checked in (confirmed live) |
 | `OFFLINE_GRACE_POLLS` | Default 1 |
 | `HYDRA_UP_POWER` | Hydra `powerStatus.value`s that mean "up". Default `on,powered_on,running,online` |
+| `TEMP_ALERT_C`, `TEMP_CLEAR_C` | Default 81 / 78 |
+| `UNDER_MARKET_PCT` | Default 10 |
+| `MARKET_CHECK_S` | Default 600. How often to check Vast search visibility and market prices |
+| `HIDDEN_ALERT_S` | Default 900 |
+| `RENTAL_END_WAIT_S` | Default 180 |
 | `FETCH_ERROR_POLLS` | Default 3 |
 | `CHECKIN_TIME`, `CHECKIN_TZ` | Fleet check-in time, default 08:00 America/New_York. Also posted on every start. Empty CHECKIN_TIME turns it off |
 

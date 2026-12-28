@@ -14,6 +14,7 @@ import re
 import os
 import sys
 import time
+import urllib.parse
 import urllib.request
 import urllib.error
 from datetime import datetime, timezone
@@ -30,6 +31,18 @@ FETCH_ERROR_POLLS = int(os.environ.get("FETCH_ERROR_POLLS", "3"))
 # Fleet check-in: posted on startup, then daily at this local time ("" turns it off).
 CHECKIN_TIME = os.environ.get("CHECKIN_TIME", "08:00")
 CHECKIN_TZ = os.environ.get("CHECKIN_TZ", "America/New_York")
+# GPU temperature alert threshold (deg C), and the level it must fall below to clear.
+TEMP_ALERT_C = float(os.environ.get("TEMP_ALERT_C", "81"))
+TEMP_CLEAR_C = float(os.environ.get("TEMP_CLEAR_C", "78"))
+# Wait this long after a rental ends before reporting it, so errors that show up
+# right after the renter leaves are included as the likely cause.
+RENTAL_END_WAIT_S = int(os.environ.get("RENTAL_END_WAIT_S", "180"))
+# Marketplace checks (search visibility, market price) run this often.
+MARKET_CHECK_S = int(os.environ.get("MARKET_CHECK_S", "600"))
+# An idle listed machine must be missing from search this long before we alert.
+HIDDEN_ALERT_S = int(os.environ.get("HIDDEN_ALERT_S", "900"))
+# Alert when our per-GPU price is more than this % below the market median for the model.
+UNDER_MARKET_PCT = float(os.environ.get("UNDER_MARKET_PCT", "10"))
 # Hydra "failed latest GPU validation" alerts (off: they don't affect rentals).
 HYDRA_VALIDATION_ALERTS = os.environ.get("HYDRA_VALIDATION_ALERTS", "0") == "1"
 # Vast errors matching this are config problems: alert even if the machine is rented.
@@ -102,6 +115,11 @@ def vast_status(m):
                                           "desc": f"{m.get('num_gpus', '?')}x {m.get('gpu_name', '?')}",
                                           "rented": (m.get("current_rentals_running") or 0) > 0,
                                           "listed": m.get("listed"),
+                                          "machine_id": m.get("id"),
+                                          "gpu_name": m.get("gpu_name"),
+                                          "selftest_error": m.get("error_description") or None,
+                                          "reports": m.get("num_reports") or 0,
+                                          "temp": m.get("gpu_max_cur_temp"),
                                           "gpus_rented": sum(1 for t in (m.get("gpu_occupancy") or "").split()
                                                              if t.lower() != "x")}
 
@@ -156,10 +174,23 @@ def rental_line(state):
     hours = (samples[-1][0] - samples[0][0]) / 3600
     mpct = 100 * sum(x[1] for x in samples) / max(1, sum(x[2] for x in samples))
     gpct = 100 * sum(x[3] for x in samples) / max(1, sum(x[4] for x in samples))
-    span = ("Last 24h" if hours >= 23 else f"Last {hours:.0f}h (monitor restarted, so less than 24h of data)"
-            if hours >= 1 else "Just started, so no history yet")
-    return (f"📊 **Vast rentals**: {rm} of {tm} machines rented now ({rg} of {tg} GPUs). "
-            f"{span}: machines rented {mpct:.0f}% of the time, GPUs {gpct:.0f}%.")
+    now_line = f"📊 **Vast rentals**: {rm} of {tm} machines rented now ({rg} of {tg} GPUs)."
+    if hours < 1:
+        return now_line + " Not enough history yet for a 24h figure."
+    span = "Last 24h" if hours >= 23 else f"Last {hours:.0f}h (less than 24h of data so far)"
+    return now_line + f" {span}: machines rented {mpct:.0f}% of the time, GPUs {gpct:.0f}%."
+
+
+def price_line(state):
+    """Our median per-GPU price vs the market median, per GPU model (Vast, incl. Vast's fee)."""
+    by_model = {}
+    for k, m in state["machines"].items():
+        if k.startswith("vast:") and m.get("price") and m.get("market_median"):
+            by_model.setdefault(m.get("desc", "").split("x ", 1)[-1], []).append((m["price"], m["market_median"]))
+    if not by_model:
+        return ""
+    parts = [f"{model} ${_median([p for p, _ in v]):.2f} vs ${v[0][1]:.2f}" for model, v in sorted(by_model.items())]
+    return "💲 **Price per GPU-hr, ours vs market median**: " + " · ".join(parts)
 
 
 def _dur(sec):
@@ -235,6 +266,153 @@ def alert(emoji, serial, what, *details):
     send_alert(f"{emoji} **{serial}** {what}\n" + " · ".join(d for d in details if d))
 
 
+# ---------------------------------------------------------------- Vast rental health
+def vast_search(q):
+    key = next(iter(vast_accounts().values()), None)
+    if not key:
+        return []
+    url = VAST_URL.replace("machines/", "bundles/") + "?q=" + urllib.parse.quote(json.dumps(q))
+    d = http_json(url, headers={"Authorization": f"Bearer {key}", "Accept": "application/json"}, timeout=60)
+    return (d or {}).get("offers", []) if isinstance(d, dict) else []
+
+
+def _median(xs):
+    xs = sorted(xs)
+    n = len(xs)
+    return None if not n else (xs[n // 2] if n % 2 else (xs[n // 2 - 1] + xs[n // 2]) / 2)
+
+
+def market_check(state, vast):
+    """Every MARKET_CHECK_S: which of our machines show in search, and market price per GPU model."""
+    now = time.time()
+    if now - state.get("market_try", 0) < MARKET_CHECK_S:
+        return
+    state["market_try"] = now
+    ids = [e["machine_id"] for _, (_, _, _, _, e) in vast]
+    try:
+        ours = vast_search({"machine_id": {"in": ids}, "limit": 1000})
+        visible = {o["machine_id"] for o in vast_search({"machine_id": {"in": ids}, "rentable": {"eq": True},
+                                                         "limit": 1000})}
+        market = {}
+        for model in sorted({e["gpu_name"] for _, (_, _, _, _, e) in vast if e.get("gpu_name")}):
+            offers = vast_search({"gpu_name": {"eq": model}, "verified": {"eq": True},
+                                  "rentable": {"eq": True}, "type": "on-demand", "limit": 1000})
+            others = [o["dph_base"] / o["num_gpus"] for o in offers
+                      if o.get("num_gpus") and o.get("machine_id") not in ids and o.get("dph_base")]
+            if len(others) >= 3:
+                market[model] = {"median": _median(others), "n": len(others)}
+    except Exception as e:
+        log(f"market check failed: {e}")
+        return
+    our_price = {}
+    for o in ours:
+        if o.get("num_gpus") and o.get("dph_base"):
+            our_price[o["machine_id"]] = o["dph_base"] / o["num_gpus"]
+    state["market"] = market
+    state["market_ts"] = now  # only set on success; hidden-from-search relies on it
+    state["visible"] = sorted(visible)
+    state["our_price"] = {str(k): v for k, v in our_price.items()}
+
+
+def vast_health(state, seen, first_run):
+    machines = state["machines"]
+    vast = [(k, v) for k, v in seen.items() if k.startswith("vast:") and v[0]]
+    if not vast:
+        return
+    market_check(state, vast)
+    visible = set(state.get("visible") or [])
+    now = time.time()
+    for k, (online, verified, label, raw, e) in vast:
+        m = machines[k]
+        where, desc = m.get("where"), m.get("desc")
+
+        # Vast self-test errors (bandwidth test, CDI, ...) put renters off or hide the machine.
+        st = e.get("selftest_error")
+        if st and st != m.get("selftest_error") and not first_run:
+            alert("🟠", label, "failed a Vast SELF-TEST", where, desc, st)
+        elif not st and m.get("selftest_error"):
+            alert("🟢", label, "self-test error cleared", where, desc)
+        m["selftest_error"] = st
+
+        # Renter reports
+        reports = e.get("reports") or 0
+        reports_prev = m.get("reports", reports)
+        if reports > m.get("reports", reports) and not first_run:
+            alert("🟠", label, "got a RENTER REPORT", where, desc,
+                  f"{reports} report(s) on record; check the machine page on Vast")
+        m["reports"] = reports
+
+        # Temperature (needs 2 polls in a row over the limit)
+        t = e.get("temp")
+        if t is not None:
+            m["hot_polls"] = m.get("hot_polls", 0) + 1 if t > TEMP_ALERT_C else 0
+            if m["hot_polls"] >= 2 and not m.get("hot_alerted"):
+                if not first_run:
+                    alert("🌡️", label, f"is RUNNING HOT: {t:.0f}°C", where, desc,
+                          f"alert level {TEMP_ALERT_C:.0f}°C")
+                m["hot_alerted"] = True
+            elif m.get("hot_alerted") and t < TEMP_CLEAR_C:
+                alert("🟢", label, f"temperature back to normal: {t:.0f}°C", where, desc)
+                m["hot_alerted"] = False
+            m["temp"] = t
+
+        # Rental ended: GPUs rented went down. Report after a short wait, with likely causes.
+        gr = e.get("gpus_rented") or 0
+        if gr < m.get("gpus_rented_prev", gr) and not first_run and not m.get("rental_end"):
+            m["rental_end"] = {"ts": now, "from": m["gpus_rented_prev"], "to": gr, "reports": reports_prev}
+        m["gpus_rented_prev"] = gr
+        pend = m.get("rental_end")
+        if pend and now - pend["ts"] >= RENTAL_END_WAIT_S:
+            causes = []
+            if st:
+                causes.append(f"self-test error: {st}")
+            if m.get("vm_error"):
+                causes.append(f"VM error: {m['vm_error']}")
+            if reports > pend.get("reports", reports):
+                causes.append("renter filed a report")
+            if verified is False:
+                causes.append("machine is not verified")
+            if not online:
+                causes.append("machine went offline")
+            if m.get("hot_alerted"):
+                causes.append(f"GPUs running hot ({m.get('temp', 0):.0f}°C)")
+            free = f"{pend['from'] - gr} GPU(s) freed, {gr} of {e.get('gpus')} still rented"
+            if causes:
+                alert("🟠", label, "RENTAL ENDED with errors", where, desc, free, "likely cause: " + "; ".join(causes))
+            else:
+                alert("⚪", label, "rental ended", where, desc, free, "no errors reported")
+            m["rental_end"] = None
+
+        # Listed, has free GPUs, healthy, but not in Vast search = invisible to renters.
+        mid = e.get("machine_id")
+        hidden = now - state.get("market_ts", 0) < 1800 and e.get("listed") and (e.get("gpus") or 0) > gr \
+            and mid not in visible
+        m["hidden_since"] = (m.get("hidden_since") or now) if hidden else None
+        hidden = hidden and now - m["hidden_since"] >= HIDDEN_ALERT_S
+        if hidden and not m.get("hidden_alerted"):
+            if not first_run:
+                why = st or m.get("vm_error") or ("not verified" if verified is False else "no reason given by Vast")
+                alert("🔴", label, "is HIDDEN from Vast search", where, desc,
+                      f"listed with {(e.get('gpus') or 0) - gr} free GPU(s) but renters can't see it", f"reason: {why}")
+            m["hidden_alerted"] = True
+        elif not hidden and m.get("hidden_alerted"):
+            alert("🟢", label, "is visible in Vast search again", where, desc)
+            m["hidden_alerted"] = False
+
+        # Priced under market for its GPU model
+        mk = (state.get("market") or {}).get(e.get("gpu_name") or "")
+        price = (state.get("our_price") or {}).get(str(mid))
+        under = bool(mk and price and price < mk["median"] * (1 - UNDER_MARKET_PCT / 100))
+        if under and not m.get("under_alerted"):
+            if not first_run:
+                alert("💲", label, "is priced UNDER MARKET", where, desc,
+                      f"${price:.3f}/GPU-hr vs market median ${mk['median']:.3f} ({mk['n']} other listings)")
+            m["under_alerted"] = True
+        elif not under and m.get("under_alerted") and mk and price:
+            m["under_alerted"] = False
+        m["price"], m["market_median"] = price, (mk or {}).get("median")
+
+
 def checkin_due(state):
     """True on startup and once a day after CHECKIN_TIME (local), so a dead monitor gets noticed."""
     if not CHECKIN_TIME:
@@ -293,6 +471,7 @@ def poll(state):
             where += ", passed through to Vast"
         desc = desc or prev.get("desc")
         prev["desc"] = desc
+        prev["where"] = where
         prev["label"] = label
         prev["offline_polls"] = 0 if online else prev.get("offline_polls", 0) + 1
 
@@ -351,6 +530,8 @@ def poll(state):
         prev["online"] = online
         machines[k] = prev
 
+    vast_health(state, seen, first_run)
+
     # Vast rental sample for the check-in (Terra-serial machines only).
     vm = [(v[2], v[4]) for k, v in seen.items() if k.startswith("vast:") and SERIAL_RE.match(v[2])]
     if vm:
@@ -373,6 +554,14 @@ def poll(state):
                 p.append(f"not verified on {src}")
             if m.get("listed") is False:
                 p.append("unlisted on Vast")
+            if m.get("selftest_error"):
+                p.append(f"Vast self-test: {m['selftest_error']}")
+            if m.get("hidden_alerted"):
+                p.append("hidden from Vast search")
+            if m.get("hot_alerted"):
+                p.append(f"running hot ({m.get('temp', 0):.0f}°C)")
+            if m.get("under_alerted"):
+                p.append(f"priced under market (${m['price']:.3f} vs ${m['market_median']:.3f}/GPU-hr)")
             if m.get("vm_error") and m.get("vm_error_seen_rented") and m.get("rented"):
                 since = m.get("rented_since")
                 watch.append(f"• **{serial_of(m['label'])}**: {m['vm_error']} "
@@ -388,6 +577,9 @@ def poll(state):
             msg += ("\n\n👀 **Errors on rented machines** (probably stale, since a renter is running on them):\n"
                     + "\n".join(sorted(watch)))
         rl = rental_line(state)
+        pl = price_line(state)
+        if pl:
+            rl = (rl + "\n" + pl) if rl else pl
         send_alert(msg + ("\n\n" + rl if rl else ""))
         state["last_checkin"] = datetime.now(ZoneInfo(CHECKIN_TZ)).isoformat()
     log(f"poll ok: {len(seen)} machines, {len(errors)} errors")
