@@ -45,6 +45,7 @@ done < "$SRC/.env.example"
 chown -R monitor: "$DEST"
 chmod 600 "$DEST/.env"
 
+install -m 755 "$SRC/server-monitor" /usr/local/bin/server-monitor
 install -m 644 "$SRC/server-monitor.service" /etc/systemd/system/server-monitor.service
 systemctl daemon-reload
 systemctl enable server-monitor >/dev/null
@@ -53,5 +54,6 @@ sleep 5
 systemctl --no-pager --lines=15 status server-monitor || true
 echo
 echo "Installed. A fleet check-in should appear in Slack/Discord within a minute."
-echo "Follow the log:   journalctl -u server-monitor -f"
+echo "Pause a machine:  sudo server-monitor pause TC192-00012 4h \"working on it\""
+echo "Follow the log:   sudo server-monitor log"
 echo "Change settings:  sudo nano $DEST/.env && sudo systemctl restart server-monitor"

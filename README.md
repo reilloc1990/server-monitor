@@ -27,6 +27,17 @@ sudo ./install.sh        # asks for each key/webhook (hidden input), installs an
 Update later: `cd server-monitor && git pull && sudo ./install.sh` (keeps your settings).
 Watch it: `journalctl -u server-monitor -f`. Change settings: `sudo nano /opt/server-monitor/.env && sudo systemctl restart server-monitor`.
 
+## Pausing alerts for a machine you're working on
+```
+sudo server-monitor pause TC192-00012 4h "swapping GPU 3"   # 30m, 4h, 2d or forever (default 4h)
+sudo server-monitor pause TC192-00011,TC192-00012 2h         # several at once
+sudo server-monitor resume TC192-00012
+sudo server-monitor paused                                    # list paused machines
+```
+The monitor posts ⏸️ when a pause starts and ▶️ when it ends (by `resume` or on expiry), with the machine's
+current problems, since anything that happened during the pause was not alerted. Paused machines keep being
+tracked and are listed in the morning check-in. Every alert also shows the machine's SSH IP.
+
 ## AI fix advisor
 When an error alert fires (VM error, Vast self-test failure, rental ended with errors, hidden from search,
 deverified, running hot, renter report, GPU count drop), the monitor asks Claude for a fix plan and posts it

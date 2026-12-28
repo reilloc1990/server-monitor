@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Command-line helper, installed as /usr/local/bin/server-monitor. Run with sudo:
+#   sudo server-monitor pause TC192-00012 4h "swapping GPU 3"   (30m, 4h, 2d or forever; default 4h)
+#   sudo server-monitor pause TC192-00012,TC192-00011 2h
+#   sudo server-monitor resume TC192-00012
+#   sudo server-monitor paused
+#   sudo server-monitor --advise TC192-00012        (AI fix suggestion, printed here only)
+#   sudo server-monitor status | log                (service status / follow the log)
+set -euo pipefail
+D=/opt/server-monitor
+case "${1:-}" in
+  status) exec systemctl --no-pager status server-monitor ;;
+  log)    exec journalctl -u server-monitor -f ;;
+  ""|-h|--help) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+esac
+[ "$(id -u)" -eq 0 ] || { echo "Run with sudo: sudo server-monitor $*"; exit 1; }
+exec sudo -u monitor env SUDO_USER="${SUDO_USER:-root}" bash -c \
+  'set -a; . '"$D"'/.env; set +a; cd '"$D"'; STATE_FILE='"$D"'/monitor_state.json exec '"$D"'/venv/bin/python monitor.py "$@"' _ "$@"

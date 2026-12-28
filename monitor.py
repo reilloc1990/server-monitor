@@ -93,6 +93,15 @@ def vast_fetch(key):
     return data.get("machines", data) if isinstance(data, dict) else data
 
 
+# SSH address per serial (Hydra's primary IPv4, else Vast's public IP). Shown in alerts,
+# never sent to the AI advisor.
+IPS = {"hydra": {}, "vast": {}}
+
+
+def ip_of(serial):
+    return IPS["hydra"].get(serial) or IPS["vast"].get(serial)
+
+
 # Latest raw platform data per serial, handed to the AI advisor (no IPs, keys or emails).
 RAW = {}
 VAST_FIELDS = ("hostname", "gpu_name", "num_gpus", "gpu_ram", "gpu_max_cur_temp", "driver_version",
@@ -123,6 +132,8 @@ def vast_status(m):
         online = False
     label = serial_of(m.get("hostname") or f"Vast machine {m.get('id')}")
     RAW.setdefault(label, {})["vast"] = {k: m.get(k) for k in VAST_FIELDS}
+    if m.get("public_ipaddr"):
+        IPS["vast"][label] = str(m["public_ipaddr"]).strip()
     raw = verification or "unknown"
     if m.get("timeout"):
         raw += f", last check-in {int(float(m['timeout']))}s ago"
@@ -168,6 +179,9 @@ def hydra_status(s):
     gpu = ((s.get("specs") or {}).get("gpu") or {})
     label = serial_of(name)
     RAW.setdefault(label, {})["hydra"] = {k: s.get(k) for k in HYDRA_FIELDS}
+    ip = (s.get("networking") or {}).get("ipv4") or ((s.get("primaryIp4") or {}).get("address") or "").split("/")[0]
+    if ip:
+        IPS["hydra"][label] = ip
     diag = s.get("diagnosticLogs") or {}
     problem = None
     if s.get("isHealthy") is False and HYDRA_VALIDATION_ALERTS:
@@ -279,6 +293,68 @@ def short_name(label):
     return serial_of(label).lower()
 
 
+# ---------------------------------------------------------------- pausing
+# Paused machines: {serial: {"until": epoch or null, "reason": str, "by": str}}.
+PAUSE_FILE = os.environ.get("PAUSE_FILE", os.path.join(os.path.dirname(os.path.abspath(STATE_FILE)), "paused.json"))
+PAUSED = {}
+
+
+def load_paused():
+    try:
+        with open(PAUSE_FILE) as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+
+def save_paused(p):
+    tmp = PAUSE_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(p, f, indent=1)
+    os.replace(tmp, PAUSE_FILE)
+
+
+def is_paused(serial):
+    p = PAUSED.get(serial)
+    return bool(p) and (p.get("until") is None or p["until"] > time.time())
+
+
+def parse_duration(txt):
+    """'30m', '4h', '2d' -> seconds; 'forever' -> None."""
+    txt = txt.strip().lower()
+    if txt in ("forever", "indefinite", "0"):
+        return None
+    units = {"m": 60, "h": 3600, "d": 86400}
+    if txt[-1] in units and txt[:-1].replace(".", "", 1).isdigit():
+        return float(txt[:-1]) * units[txt[-1]]
+    raise ValueError(f"can't read duration '{txt}': use e.g. 30m, 4h, 2d or forever")
+
+
+def refresh_pauses(machines):
+    """Reload the pause file each poll; announce pauses that expired or were lifted."""
+    global PAUSED
+    prev, now_p = PAUSED, load_paused()
+    expired = {sn for sn, p in now_p.items() if p.get("until") is not None and p["until"] <= time.time()}
+    if expired:
+        for sn in expired:
+            now_p.pop(sn)
+        try:
+            save_paused(now_p)
+        except OSError as e:
+            log(f"can't update {PAUSE_FILE}: {e}")
+    for sn in set(prev) - set(now_p):
+        bad, watch = fleet_issues({k: m for k, m in machines.items() if serial_of(m["label"]) == sn})
+        probs = "; ".join(bad.get(sn, [])) or "no open problems"
+        send_alert(f"▶️ **{sn}** alerts resumed\n" + (f"IP `{ip_of(sn)}` · " if ip_of(sn) else "")
+                   + f"current state: {probs}")
+    for sn in set(now_p) - set(prev):
+        p = now_p[sn]
+        until = ("until resumed" if p.get("until") is None else
+                 "until " + datetime.fromtimestamp(p["until"], ZoneInfo(CHECKIN_TZ)).strftime("%a %-I:%M %p %Z"))
+        send_alert(f"⏸️ **{sn}** alerts paused {until}" + (f"\nReason: {p['reason']}" if p.get("reason") else ""))
+    PAUSED = now_p
+
+
 # Alerts that get an AI fix suggestion as a follow-up.
 ADVISE_ON = ("ERROR", "SELF-TEST", "RENTAL ENDED with errors", "HIDDEN", "DEVERIFIED", "RUNNING HOT",
              "RENTER REPORT", "GPU COUNT DROPPED")
@@ -286,14 +362,19 @@ HISTORY = {}  # serial -> recent alert lines, for the advisor's context
 
 
 def alert(emoji, serial, what, *details):
-    text = f"{emoji} **{serial}** {what}\n" + " · ".join(d for d in details if d)
+    ip = ip_of(serial)
+    text = (f"{emoji} **{serial}** {what}\n" + (f"IP `{ip}` · " if ip else "")
+            + " · ".join(d for d in details if d))
+    if is_paused(serial):
+        log("PAUSED, not sent: " + text.replace("\n", " | "))
+        return
     send_alert(text)
     h = HISTORY.setdefault(serial, [])
     h.append(f"{datetime.now(timezone.utc):%Y-%m-%d %H:%MZ} {what} | " + " · ".join(d for d in details if d))
     del h[:-15]
     if any(w in what for w in ADVISE_ON):
-        advisor.request(serial, what + " " + " ".join(str(d) for d in details if d), text,
-                        advisor_context(serial))
+        advisor.request(serial, what + " " + " ".join(str(d) for d in details if d),
+                        text.replace(f"IP `{ip}` · ", "") if ip else text, advisor_context(serial))
 
 
 def advisor_context(serial):
@@ -447,6 +528,37 @@ def vast_health(state, seen, first_run):
         m["price"], m["market_median"] = price, (mk or {}).get("median")
 
 
+def fleet_issues(machines):
+    """Current problems per serial, plus stale-looking errors on rented machines."""
+    issues, watch = {}, []  # serial -> list of problems; stale-looking errors
+    for k, m in machines.items():
+        src = "Vast" if k.startswith("vast:") else "Hydra"
+        p = issues.setdefault(serial_of(m["label"]), [])
+        if not m.get("online"):
+            p.append(f"offline on {src}")
+        if m.get("verified") is False:
+            p.append(f"not verified on {src}")
+        if m.get("listed") is False:
+            p.append("unlisted on Vast")
+        if m.get("selftest_error"):
+            p.append(f"Vast self-test: {m['selftest_error']}")
+        if m.get("hidden_alerted"):
+            p.append("hidden from Vast search")
+        if m.get("hot_alerted"):
+            p.append(f"running hot ({m.get('temp', 0):.0f}°C)")
+        if m.get("under_alerted"):
+            p.append(f"priced under market (${m['price']:.3f} vs ${m['market_median']:.3f}/GPU-hr)")
+        if m.get("vm_error") and m.get("vm_error_seen_rented") and m.get("rented"):
+            since = m.get("rented_since")
+            sn = serial_of(m["label"])
+            watch.append(f"• **{sn}**" + (f" `{ip_of(sn)}`" if ip_of(sn) else "") + f": {m['vm_error']} "
+                         f"(rented{' for ' + _dur(time.time() - since) if since and time.time() - since > 600 else ''}; "
+                         f"I'll alert if it's still there when the rental ends)")
+        elif m.get("vm_error"):
+            p.append(f"{src}: {m['vm_error']}")
+    return {sn: p for sn, p in issues.items() if p}, watch
+
+
 def checkin_due(state):
     """True on startup and once a day after CHECKIN_TIME (local), so a dead monitor gets noticed."""
     if not CHECKIN_TIME:
@@ -462,6 +574,7 @@ def checkin_due(state):
 
 
 def poll(state):
+    refresh_pauses(state["machines"])
     seen, errors = collect()
     # Same physical box on both platforms? (Hydra nickname == Vast hostname)
     on_hydra = {short_name(v[2]) for k, v in seen.items() if k.startswith("hydra:")}
@@ -578,35 +691,16 @@ def poll(state):
     if checkin_due(state):
         hyd = {serial_of(m["label"]) for k, m in machines.items() if k.startswith("hydra:")}
         vst = {serial_of(m["label"]) for k, m in machines.items() if k.startswith("vast:")}
-        issues, watch = {}, []  # serial -> list of problems; stale-looking errors
-        for k, m in machines.items():
-            src = "Vast" if k.startswith("vast:") else "Hydra"
-            p = issues.setdefault(serial_of(m["label"]), [])
-            if not m.get("online"):
-                p.append(f"offline on {src}")
-            if m.get("verified") is False:
-                p.append(f"not verified on {src}")
-            if m.get("listed") is False:
-                p.append("unlisted on Vast")
-            if m.get("selftest_error"):
-                p.append(f"Vast self-test: {m['selftest_error']}")
-            if m.get("hidden_alerted"):
-                p.append("hidden from Vast search")
-            if m.get("hot_alerted"):
-                p.append(f"running hot ({m.get('temp', 0):.0f}°C)")
-            if m.get("under_alerted"):
-                p.append(f"priced under market (${m['price']:.3f} vs ${m['market_median']:.3f}/GPU-hr)")
-            if m.get("vm_error") and m.get("vm_error_seen_rented") and m.get("rented"):
-                since = m.get("rented_since")
-                watch.append(f"• **{serial_of(m['label'])}**: {m['vm_error']} "
-                             f"(rented{' for ' + _dur(time.time() - since) if since and time.time() - since > 600 else ''}; "
-                             f"I'll alert if it's still there when the rental ends)")
-            elif m.get("vm_error"):
-                p.append(f"{src}: {m['vm_error']}")
-        bad = {sn: p for sn, p in issues.items() if p}
-        lines = [f"• **{sn}**: " + "; ".join(p) for sn, p in sorted(bad.items())]
+        bad, watch = fleet_issues(machines)
+        paused_now = {sn for sn in PAUSED if is_paused(sn)}
+        bad = {sn: p for sn, p in bad.items() if sn not in paused_now}
+        lines = [f"• **{sn}**" + (f" `{ip_of(sn)}`" if ip_of(sn) else "") + ": " + "; ".join(p)
+                 for sn, p in sorted(bad.items())]
         msg = (f"💓 **Fleet check-in**: {len(hyd | vst)} servers ({len(hyd & vst)} also on Vast). "
                + (f"{len(bad)} need attention:\n" + "\n".join(lines) if bad else "All healthy."))
+        if paused_now:
+            msg += "\n\n⏸️ **Paused**: " + ", ".join(
+                f"{sn}" + (f" ({PAUSED[sn]['reason']})" if PAUSED[sn].get("reason") else "") for sn in sorted(paused_now))
         if watch:
             msg += ("\n\n👀 **Errors on rented machines** (probably stale, since a renter is running on them):\n"
                     + "\n".join(sorted(watch)))
@@ -619,6 +713,44 @@ def poll(state):
     log(f"poll ok: {len(seen)} machines, {len(errors)} errors")
 
 
+def pause_cli(args):
+    """server-monitor pause TC192-00012 [4h|30m|2d|forever] [reason...] | resume TC192-00012 | paused"""
+    p = load_paused()
+    cmd = args[0]
+    if cmd == "paused":
+        live = {sn: v for sn, v in p.items() if v.get("until") is None or v["until"] > time.time()}
+        if not live:
+            print("No machines paused.")
+        for sn, v in sorted(live.items()):
+            until = "until resumed" if v.get("until") is None else f"for {_dur(v['until'] - time.time())} more"
+            print(f"{sn}: paused {until}" + (f" ({v['reason']})" if v.get("reason") else ""))
+        return
+    if len(args) < 2:
+        print(pause_cli.__doc__)
+        sys.exit(1)
+    serials = [serial_of(x) for x in args[1].split(",")]
+    if cmd == "resume":
+        for sn in serials:
+            print(f"{sn}: resumed" if p.pop(sn, None) else f"{sn}: wasn't paused")
+        save_paused(p)
+        return
+    secs, reason = 4 * 3600, ""
+    rest = args[2:]
+    if rest:
+        try:
+            secs = parse_duration(rest[0])
+            rest = rest[1:]
+        except ValueError:
+            pass  # no duration given; first word is part of the reason
+    reason = " ".join(rest)
+    for sn in serials:
+        p[sn] = {"until": None if secs is None else time.time() + secs, "reason": reason,
+                 "by": os.environ.get("SUDO_USER") or os.environ.get("USER") or ""}
+        print(f"{sn}: alerts paused " + ("until you resume them" if secs is None else f"for {_dur(secs)}")
+              + ". The monitor posts a note within a minute.")
+    save_paused(p)
+
+
 def main():
     if "--dump" in sys.argv:
         for acct, key in vast_accounts().items():
@@ -627,6 +759,8 @@ def main():
         print("== Hydra")
         print(json.dumps(hydra_fetch(), indent=1)[:20000])
         return
+    if len(sys.argv) > 1 and sys.argv[1] in ("pause", "resume", "paused"):
+        return pause_cli(sys.argv[1:])
     if "--advise" in sys.argv:
         serial = serial_of(sys.argv[sys.argv.index("--advise") + 1])
         collect()
