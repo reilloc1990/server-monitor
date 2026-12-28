@@ -16,14 +16,14 @@ command -v systemctl >/dev/null || { echo "This script needs systemd."; exit 1; 
 id monitor >/dev/null 2>&1 || useradd -r -s /usr/sbin/nologin monitor
 
 mkdir -p "$DEST"
-install -m 644 "$SRC/monitor.py" "$SRC/advisor.py" "$SRC/README.md" "$SRC/.env.example" "$DEST/"
+install -m 644 "$SRC/monitor.py" "$SRC/advisor.py" "$SRC/slackbot.py" "$SRC/README.md" "$SRC/.env.example" "$DEST/"
 
 # Python environment with the Anthropic SDK, for the AI fix advisor.
 if [ ! -x "$DEST/venv/bin/python" ]; then
   python3 -m venv "$DEST/venv" 2>/dev/null || {
     echo "Installing python3-venv..."; apt-get install -y python3-venv >/dev/null && python3 -m venv "$DEST/venv"; }
 fi
-"$DEST/venv/bin/pip" install -q --upgrade anthropic
+"$DEST/venv/bin/pip" install -q --upgrade anthropic slack_bolt
 
 # Ask for each setting that .env doesn't have yet (input is hidden). On first install
 # that is all of them; on an update, only newly added ones.

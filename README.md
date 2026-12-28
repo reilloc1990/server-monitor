@@ -38,6 +38,15 @@ The monitor posts ⏸️ when a pause starts and ▶️ when it ends (by `resume
 current problems, since anything that happened during the pause was not alerted. Paused machines keep being
 tracked and are listed in the morning check-in. Every alert also shows the machine's SSH IP.
 
+## Slack commands
+`/monitor pause TC192-00012 4h reason` · `/monitor resume TC192-00012` · `/monitor paused` ·
+`/monitor status TC192-00012` · `/monitor advise TC192-00012` · `/monitor help`
+
+Uses Slack Socket Mode (outbound connection only; no public URL or open port needed). Setup: in the Slack app,
+enable Socket Mode, add the `/monitor` slash command and the `chat:write` and `commands` bot scopes, reinstall,
+then put `SLACK_BOT_TOKEN` (xoxb-), `SLACK_APP_TOKEN` (xapp-, scope `connections:write`) and
+`SLACK_ALLOWED_USERS` (member IDs) in `.env`. Anyone not on the list is refused and shown their ID.
+
 ## AI fix advisor
 When an error alert fires (VM error, Vast self-test failure, rental ended with errors, hidden from search,
 deverified, running hot, renter report, GPU count drop), the monitor asks Claude for a fix plan and posts it

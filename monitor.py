@@ -21,6 +21,7 @@ from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 import advisor
+import slackbot
 
 POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "60"))
 # A machine must look offline this many polls in a row before we alert.
@@ -713,6 +714,68 @@ def poll(state):
     log(f"poll ok: {len(seen)} machines, {len(errors)} errors")
 
 
+class SlackAPI:
+    """What the Slack bot may do: the same actions as the command line, nothing more."""
+    state = None  # set in main()
+    serial_of = staticmethod(serial_of)
+    parse_duration = staticmethod(parse_duration)
+    dur = staticmethod(_dur)
+    advisor_enabled = staticmethod(advisor.enabled)
+
+    def known(self, serial):
+        return serial in RAW
+
+    def pause(self, serials, secs, reason, by):
+        p = load_paused()
+        for sn in serials:
+            p[sn] = {"until": None if secs is None else time.time() + secs, "reason": reason, "by": by}
+        save_paused(p)
+
+    def resume(self, serials):
+        p = load_paused()
+        done = [sn for sn in serials if p.pop(sn, None)]
+        save_paused(p)
+        return done
+
+    def paused_now(self):
+        out = []
+        for sn, v in sorted(load_paused().items()):
+            if v.get("until") is None:
+                out.append((sn, "until resumed", v.get("reason")))
+            elif v["until"] > time.time():
+                out.append((sn, f"{_dur(v['until'] - time.time())} left", v.get("reason")))
+        return out
+
+    def status(self, serial):
+        machines = (self.state or {}).get("machines", {})
+        mine = {k: m for k, m in machines.items() if serial_of(m["label"]) == serial}
+        bad, watch = fleet_issues(mine)
+        lines = [f"*{serial}*" + (f" · IP `{ip_of(serial)}`" if ip_of(serial) else "")]
+        for k, m in sorted(mine.items()):
+            src = platform_of(k)
+            bits = ["online" if m.get("online") else "OFFLINE"]
+            if k.startswith("vast:"):
+                bits.append("rented" if m.get("rented") else "idle")
+                if m.get("temp") is not None:
+                    bits.append(f"{m['temp']:.0f}°C")
+                if m.get("price"):
+                    bits.append(f"${m['price']:.2f}/GPU-hr")
+            lines.append(f"• {src}: " + ", ".join(bits))
+        probs = bad.get(serial, []) + [w.split(": ", 1)[-1] for w in watch]
+        lines.append("Problems: " + ("; ".join(probs) if probs else "none"))
+        if is_paused(serial):
+            lines.append("⏸️ Alerts paused")
+        return "\n".join(lines)
+
+    def advise(self, serial):
+        ctx = advisor_context(serial)
+        v = ctx["platforms"].get("vast") or {}
+        h = ctx["platforms"].get("hydra") or {}
+        problem = "; ".join(str(x) for x in (v.get("error_description"), v.get("vm_error_msg"),
+                                              (h.get("diagnosticLogs") or {}).get("level")) if x)
+        return advisor.ask(f"Requested from Slack for {serial}. Reported problems: {problem or 'none reported'}", ctx)
+
+
 def pause_cli(args):
     """server-monitor pause TC192-00012 [4h|30m|2d|forever] [reason...] | resume TC192-00012 | paused"""
     p = load_paused()
@@ -780,7 +843,10 @@ def main():
     if advisor.start(send_alert):
         log(f"AI advisor on ({advisor.MODEL})")
     state = load_state()
-    state["started"] = False  # post a check-in on every (re)start
+    state["started"] = False
+    SlackAPI.state = state
+    if slackbot.start(SlackAPI()):
+        log("Slack commands on (/monitor)")  # post a check-in on every (re)start
     while True:
         try:
             poll(state)
