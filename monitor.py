@@ -36,6 +36,7 @@ CHECKIN_TIME = os.environ.get("CHECKIN_TIME", "08:00")
 CHECKIN_TZ = os.environ.get("CHECKIN_TZ", "America/New_York")
 # Repeat alerts of the same kind for the same machine within this window are held back and
 # summarised once at the end of it (a recovery right after the first alert still goes out).
+ALERT_SEND_DROPS = int(os.environ.get("ALERT_SEND_DROPS", "2"))
 ALERT_REPEAT_WINDOW_S = float(os.environ.get("ALERT_REPEAT_WINDOW_H", "2")) * 3600
 # GPU temperature alert threshold (deg C), and the level it must fall below to clear.
 TEMP_ALERT_C = float(os.environ.get("TEMP_ALERT_C", "81"))
@@ -383,20 +384,31 @@ def family_of(what):
 
 
 def throttled(emoji, serial, what):
-    """True if this alert should be held back as a repeat."""
+    """True if this alert should be held back as a repeat.
+
+    In each window the first ALERT_SEND_DROPS problems are sent, as long as the machine
+    recovered in between, and so is the recovery after each. From the next one on the
+    machine is flapping: alerts are held and summarised at the end of the window."""
     key = f"{serial}|{family_of(what)}"
     t = THROTTLE.get(key)
     now = time.time()
     recovery = emoji == "🟢"
-    if t and now - t["first"] < ALERT_REPEAT_WINDOW_S:
-        if recovery and t.get("open") and not t["count"]:
-            t["open"] = False  # first recovery after the first problem: let it through
+    if not t or now - t["first"] >= ALERT_REPEAT_WINDOW_S:
+        t = THROTTLE[key] = {"first": now, "count": 0, "last": what, "open": False, "sent": 0}
+    t.setdefault("sent", 1 if t.get("open") or t.get("count") else 0)
+    if recovery:
+        if t["open"]:  # recovery from a problem we told you about
+            t["open"] = False
             return False
-        t["count"] += 1
-        t["last"] = what
-        return True
-    THROTTLE[key] = {"first": now, "count": 0, "last": what, "open": not recovery}
-    return False
+        if not t["sent"]:
+            return False  # nothing sent in this window, so nothing to hold
+    elif not t["open"] and t["sent"] < ALERT_SEND_DROPS:
+        t["open"] = True
+        t["sent"] += 1
+        return False
+    t["count"] += 1
+    t["last"] = what
+    return True
 
 
 def flush_throttle(machines):

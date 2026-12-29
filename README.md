@@ -12,7 +12,7 @@ Polls every Vast account and Hydra Host (Brokkr) once a minute and posts to Slac
 - 🔴 is **hidden from Vast search**: listed with free GPUs but missing from the marketplace for 15 min
 - 💲 is **priced under market**: per-GPU price more than 10% below the median of other verified on-demand listings of the same GPU model (checked every 10 min)
 - 🌡️ **runs hot**: hottest GPU over 81°C for 2 checks in a row (clears below 78°C)
-- 🔁 **repeat alerts are held back**: after an alert, more alerts of the same kind for the same machine within 2 h (`ALERT_REPEAT_WINDOW_H`) are summarised once at the end of the window. The first recovery right after the first alert still goes out
+- 🔁 **repeat alerts are held back**: after an alert, the first two drops of a machine within 2 h (`ALERT_REPEAT_WINDOW_H`), and the recovery after each, are sent right away. From the third drop on the machine is flapping: alerts of that kind are held and summarised once at the end of the window (`ALERT_SEND_DROPS`, default 2)
 - ⚠️ the monitor can't reach an account's API 3 polls in a row (rate limits are retried first)
 - 💓 fleet check-in at 8 AM Eastern daily and on every start: servers needing attention by serial, errors being watched on rented machines, and Vast rentals (X of Y machines rented now, % rented over the last 24 h)
 
