@@ -7,7 +7,7 @@ Polls every Vast account and Hydra Host (Brokkr) once a minute and posts to Slac
 - 🟠 shows a **GPU count drop**
 - 🟠 reports an **error**: a Vast VM error or a failed Hydra diagnostic report. Config errors (IOMMU/DRM) alert right away; other Vast errors on a machine that is rented are held (the renter proves it runs) and alerted only if still there when the rental ends. Hydra GPU-validation alerts are off by default (`HYDRA_VALIDATION_ALERTS=1` turns them on)
 - 🟢 **recovers** from any of the above
-- ⚪/🟠 a **rental ends** on Vast: reported ~3 min later with the likely cause (self-test error, VM error, renter report, deverified, offline, overheating) or "no errors reported". Vast gives no reason for a rental ending, so the cause is inferred from what the machine shows at that moment
+- ⚪/🟠 a **rental ends** on Vast: reported ~3 min later with the likely cause (self-test error, VM error, renter report, deverified, offline, overheating) or "no errors reported". Only errors that appeared during or right after the rental are blamed; older ones are listed as "still showing from before this rental". Vast gives no reason for a rental ending, so the cause is inferred from what the machine shows at that moment
 - 🟠 fails a **Vast self-test** (e.g. bandwidth test, "failed to inject CDI devices") or gets a **renter report**
 - 🔴 is **hidden from Vast search**: listed with free GPUs but missing from the marketplace for 15 min
 - 💲 is **priced under market**: per-GPU price more than 10% below the median of other verified on-demand listings of the same GPU model (checked every 10 min)
@@ -57,6 +57,10 @@ so alerts are never delayed, and each server/problem pair is analysed at most on
 - Ask on demand: `sudo -u monitor bash -c 'set -a; . /opt/server-monitor/.env; /opt/server-monitor/venv/bin/python /opt/server-monitor/monitor.py --advise TC192-00012'`
 - Data sent to Claude: the alert text, recent alerts for that server, and hardware/status fields from Vast and Hydra. No IP addresses, SSH keys, emails or API keys.
 - Settings: `ADVISOR_MODEL` (default `claude-opus-5-6`, which needs 30-day data retention on the API org), `ADVISOR_EFFORT` (default `high`), `ADVISOR_COOLDOWN_H` (default 24), `ADVISOR_WEB_SEARCH` (default 1: lets Claude look up Vast/NVIDIA docs).
+
+## Diagnosing a server after an alert
+Vast only reports a one-line error. [`hostlog/`](hostlog/README.md) runs on each GPU server and records what happened there:
+`sudo hostlog report` on the server shows the likely cause.
 
 ## Manual runs
 ```
