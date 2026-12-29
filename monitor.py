@@ -34,6 +34,9 @@ FETCH_ERROR_POLLS = int(os.environ.get("FETCH_ERROR_POLLS", "3"))
 # Fleet check-in: posted on startup, then daily at this local time ("" turns it off).
 CHECKIN_TIME = os.environ.get("CHECKIN_TIME", "08:00")
 CHECKIN_TZ = os.environ.get("CHECKIN_TZ", "America/New_York")
+# Repeat alerts of the same kind for the same machine within this window are held back and
+# summarised once at the end of it (a recovery right after the first alert still goes out).
+ALERT_REPEAT_WINDOW_S = float(os.environ.get("ALERT_REPEAT_WINDOW_H", "2")) * 3600
 # GPU temperature alert threshold (deg C), and the level it must fall below to clear.
 TEMP_ALERT_C = float(os.environ.get("TEMP_ALERT_C", "81"))
 TEMP_CLEAR_C = float(os.environ.get("TEMP_CLEAR_C", "78"))
@@ -102,6 +105,8 @@ IPS = {"hydra": {}, "vast": {}}
 def ip_of(serial):
     return IPS["hydra"].get(serial) or IPS["vast"].get(serial)
 
+
+HYDRA_RES = {}  # serial -> Hydra reservation type ("Rented", "Self-Provisioned", ...)
 
 # Latest raw platform data per serial, handed to the AI advisor (no IPs, keys or emails).
 RAW = {}
@@ -180,6 +185,7 @@ def hydra_status(s):
     gpu = ((s.get("specs") or {}).get("gpu") or {})
     label = serial_of(name)
     RAW.setdefault(label, {})["hydra"] = {k: s.get(k) for k in HYDRA_FIELDS}
+    HYDRA_RES[label] = (s.get("customer") or {}).get("reservationType")
     ip = (s.get("networking") or {}).get("ipv4") or ((s.get("primaryIp4") or {}).get("address") or "").split("/")[0]
     if ip:
         IPS["hydra"][label] = ip
@@ -356,6 +362,63 @@ def refresh_pauses(machines):
     PAUSED = now_p
 
 
+# ---------------------------------------------------------------- repeat-alert throttle
+FAMILIES = (("OFFLINE", "offline/online"), ("back ONLINE", "offline/online"), ("DISAPPEARED", "offline/online"),
+            ("DEVERIFIED", "verification"), ("verified again", "verification"),
+            ("SELF-TEST", "self-test"), ("self-test error cleared", "self-test"),
+            ("ERROR", "error"), ("error cleared", "error"),
+            ("RUNNING HOT", "temperature"), ("temperature back", "temperature"),
+            ("HIDDEN", "search visibility"), ("visible in Vast search", "search visibility"),
+            ("UNLISTED", "listing"), ("listed on Vast again", "listing"),
+            ("RENTAL ENDED", "rental"), ("rental ended", "rental"),
+            ("UNDER MARKET", "price"), ("RENTER REPORT", "renter report"), ("GPU COUNT", "GPU count"))
+THROTTLE = {}  # "serial|family" -> {"first", "count", "last", "open"}; lives in state["throttle"]
+
+
+def family_of(what):
+    for word, fam in FAMILIES:
+        if word in what:
+            return fam
+    return what
+
+
+def throttled(emoji, serial, what):
+    """True if this alert should be held back as a repeat."""
+    key = f"{serial}|{family_of(what)}"
+    t = THROTTLE.get(key)
+    now = time.time()
+    recovery = emoji == "🟢"
+    if t and now - t["first"] < ALERT_REPEAT_WINDOW_S:
+        if recovery and t.get("open") and not t["count"]:
+            t["open"] = False  # first recovery after the first problem: let it through
+            return False
+        t["count"] += 1
+        t["last"] = what
+        return True
+    THROTTLE[key] = {"first": now, "count": 0, "last": what, "open": not recovery}
+    return False
+
+
+def flush_throttle(machines):
+    """At the end of a window, post one summary for any alerts that were held back."""
+    now = time.time()
+    for key in list(THROTTLE):
+        t = THROTTLE[key]
+        if now - t["first"] < ALERT_REPEAT_WINDOW_S:
+            continue
+        del THROTTLE[key]
+        if not t["count"]:
+            continue
+        serial, fam = key.split("|", 1)
+        if is_paused(serial):
+            continue
+        bad, _ = fleet_issues({k: m for k, m in machines.items() if serial_of(m["label"]) == serial})
+        ip = ip_of(serial)
+        send_alert(f"🔁 **{serial}** {t['count']} more {fam} alert(s) held back in the last "
+                   f"{_dur(ALERT_REPEAT_WINDOW_S)}\n" + (f"IP `{ip}` · " if ip else "")
+                   + f"latest: {t['last']} · now: " + ("; ".join(bad.get(serial, [])) or "no open problems"))
+
+
 # Alerts that get an AI fix suggestion as a follow-up.
 ADVISE_ON = ("ERROR", "SELF-TEST", "RENTAL ENDED with errors", "HIDDEN", "DEVERIFIED", "RUNNING HOT",
              "RENTER REPORT", "GPU COUNT DROPPED")
@@ -368,6 +431,9 @@ def alert(emoji, serial, what, *details):
             + " · ".join(d for d in details if d))
     if is_paused(serial):
         log("PAUSED, not sent: " + text.replace("\n", " | "))
+        return
+    if throttled(emoji, serial, what):
+        log("REPEAT, held back: " + text.replace("\n", " | "))
         return
     send_alert(text)
     h = HISTORY.setdefault(serial, [])
@@ -573,6 +639,88 @@ def fleet_issues(machines):
     return {sn: p for sn, p in issues.items() if p}, watch
 
 
+def rental_tracking(state, seen):
+    """Per Vast machine: hourly rented/total poll counts for the last 24h, and when it went idle."""
+    now = time.time()
+    hour = str(int(now // 3600))
+    for k, v in seen.items():
+        if not k.startswith("vast:"):
+            continue
+        m = state["machines"][k]
+        e = v[4]
+        m["ip"] = ip_of(v[2])
+        rented = bool(e.get("rented"))
+        b = m.setdefault("rent_buckets", {})
+        cell = b.setdefault(hour, [0, 0])
+        cell[0] += rented
+        cell[1] += 1
+        for h in [h for h in b if int(h) < int(hour) - 24]:
+            del b[h]
+        m.setdefault("first_seen", now)
+        if rented:
+            m["idle_since"], m["idle_exact"] = None, False
+        elif not m.get("idle_since"):
+            was_rented = m.get("was_rented")
+            m["idle_since"] = now if was_rented else m["first_seen"]
+            m["idle_exact"] = bool(was_rented)
+        m["was_rented"] = rented
+
+
+def rented_pct(m):
+    b = m.get("rent_buckets") or {}
+    tot = sum(c[1] for c in b.values())
+    return None if not tot else 100 * sum(c[0] for c in b.values()) / tot
+
+
+def idle_text(m):
+    if not m.get("idle_since"):
+        return ""
+    d = _dur(time.time() - m["idle_since"])
+    return f"idle {d}" if m.get("idle_exact") else f"idle at least {d}"
+
+
+def vast_rows(machines, which="all"):
+    """One line per Vast machine (Terra serials first), filtered by rented / idle."""
+    rows = []
+    for k, m in machines.items():
+        if not k.startswith("vast:"):
+            continue
+        rented = bool(m.get("rented"))
+        if (which == "rented" and not rented) or (which == "idle" and rented):
+            continue
+        sn = serial_of(m["label"])
+        pct = rented_pct(m)
+        bits = [platform_of(k).replace("Vast ", "").strip("()")]
+        bits.append(f"rented {m.get('gpus_rented_prev', 0)}/{m.get('gpus', '?')} GPUs" if rented else idle_text(m) or "idle")
+        if pct is not None:
+            bits.append(f"{pct:.0f}% rented last 24h")
+        if m.get("price"):
+            bits.append(f"${m['price']:.2f}/GPU-hr")
+        why = m.get("selftest_error") or (m.get("vm_error") if not rented else None)
+        if not rented and why:
+            bits.append(f"⚠️ {why[:60]}")
+        if not m.get("online"):
+            bits.append("OFFLINE")
+        ip = m.get("ip") or ip_of(sn)
+        rows.append((not bool(SERIAL_RE.match(sn)), sn,
+                     ("🟢 " if rented else "🛑 ") + f"**{sn}**" + (f" `{ip}`" if ip else "") + " · " + " · ".join(bits)))
+    return [r[2] for r in sorted(rows)]
+
+
+def hydra_only_rows(machines):
+    vast = {serial_of(m["label"]) for k, m in machines.items() if k.startswith("vast:")}
+    rows = []
+    for k, m in machines.items():
+        sn = serial_of(m["label"])
+        if k.startswith("hydra:") and sn not in vast:
+            res = HYDRA_RES.get(sn) or m.get("hydra_res") or "unknown"
+            m["hydra_res"] = res
+            ip = ip_of(sn)
+            rows.append((sn, f"• **{sn}**" + (f" `{ip}`" if ip else "") + f" · Hydra: {res}"
+                         + ("" if m.get("online") else " · OFFLINE")))
+    return [r[1] for r in sorted(rows)]
+
+
 def checkin_due(state):
     """True on startup and once a day after CHECKIN_TIME (local), so a dead monitor gets noticed."""
     if not CHECKIN_TIME:
@@ -588,6 +736,8 @@ def checkin_due(state):
 
 
 def poll(state):
+    global THROTTLE
+    THROTTLE = state.setdefault("throttle", {})
     refresh_pauses(state["machines"])
     seen, errors = collect()
     # Same physical box on both platforms? (Hydra nickname == Vast hostname)
@@ -692,6 +842,8 @@ def poll(state):
         machines[k] = prev
 
     vast_health(state, seen, first_run)
+    rental_tracking(state, seen)
+    flush_throttle(machines)
 
     # Vast rental sample for the check-in (Terra-serial machines only).
     vm = [(v[2], v[4]) for k, v in seen.items() if k.startswith("vast:") and SERIAL_RE.match(v[2])]
@@ -718,6 +870,9 @@ def poll(state):
         if watch:
             msg += ("\n\n👀 **Errors on rented machines** (probably stale, since a renter is running on them):\n"
                     + "\n".join(sorted(watch)))
+        idle = vast_rows(machines, "idle")
+        if idle:
+            msg += f"\n\n🛑 **Not rented on Vast right now ({len(idle)})**:\n" + "\n".join(idle)
         rl = rental_line(state)
         pl = price_line(state)
         if pl:
@@ -779,6 +934,19 @@ class SlackAPI:
         if is_paused(serial):
             lines.append("⏸️ Alerts paused")
         return "\n".join(lines)
+
+    def rentals(self, which):
+        machines = (self.state or {}).get("machines", {})
+        rows = vast_rows(machines, which)
+        title = {"all": "All Vast machines", "rented": "Rented on Vast", "idle": "Not rented on Vast"}[which]
+        n_r = sum(1 for k, m in machines.items() if k.startswith("vast:") and m.get("rented"))
+        n_t = sum(1 for k in machines if k.startswith("vast:"))
+        out = f"**{title}** ({len(rows)}; {n_r} of {n_t} rented now)\n" + ("\n".join(rows) or "None.")
+        if which == "all":
+            h = hydra_only_rows(machines)
+            if h:
+                out += f"\n\n**On Hydra only** ({len(h)})\n" + "\n".join(h)
+        return out
 
     def advise(self, serial):
         ctx = advisor_context(serial)

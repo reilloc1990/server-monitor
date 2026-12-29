@@ -12,6 +12,7 @@ Polls every Vast account and Hydra Host (Brokkr) once a minute and posts to Slac
 - 🔴 is **hidden from Vast search**: listed with free GPUs but missing from the marketplace for 15 min
 - 💲 is **priced under market**: per-GPU price more than 10% below the median of other verified on-demand listings of the same GPU model (checked every 10 min)
 - 🌡️ **runs hot**: hottest GPU over 81°C for 2 checks in a row (clears below 78°C)
+- 🔁 **repeat alerts are held back**: after an alert, more alerts of the same kind for the same machine within 2 h (`ALERT_REPEAT_WINDOW_H`) are summarised once at the end of the window. The first recovery right after the first alert still goes out
 - ⚠️ the monitor can't reach an account's API 3 polls in a row (rate limits are retried first)
 - 💓 fleet check-in at 8 AM Eastern daily and on every start: servers needing attention by serial, errors being watched on rented machines, and Vast rentals (X of Y machines rented now, % rented over the last 24 h)
 
@@ -40,7 +41,7 @@ tracked and are listed in the morning check-in. Every alert also shows the machi
 
 ## Slack commands
 `/monitor pause TC192-00012 4h reason` · `/monitor resume TC192-00012` · `/monitor paused` ·
-`/monitor status TC192-00012` · `/monitor advise TC192-00012` · `/monitor help`
+`/monitor status TC192-00012` · `/monitor advise TC192-00012` · `/monitor list` · `/monitor rented` · `/monitor idle` · `/monitor help`
 
 Uses Slack Socket Mode (outbound connection only; no public URL or open port needed). Setup: in the Slack app,
 enable Socket Mode, add the `/monitor` slash command and the `chat:write` and `commands` bot scopes, reinstall,

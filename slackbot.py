@@ -22,6 +22,9 @@ HELP = """*Server monitor commands*
 • `/monitor resume TC192-00012`: resume alerts
 • `/monitor paused`: list paused machines
 • `/monitor status TC192-00012`: current problems, IP and rental state
+• `/monitor list`: every machine and its rental status
+• `/monitor rented`: machines rented on Vast right now
+• `/monitor idle`: machines NOT rented on Vast, how long idle, and why if there's an error
 • `/monitor advise TC192-00012`: ask the AI helper for a fix plan"""
 
 
@@ -47,6 +50,12 @@ def handle(text, user_id, user_name, api, reply):
         live = api.paused_now()
         reply("No machines paused." if not live else "⏸️ *Paused*\n" + "\n".join(
             f"• *{sn}*: {left}" + (f" ({why})" if why else "") for sn, left, why in live))
+        return
+
+    lists = {"list": "all", "all": "all", "rented": "rented",
+             "idle": "idle", "unrented": "idle", "notrented": "idle", "free": "idle"}
+    if cmd in lists:
+        reply(api.rentals(lists[cmd]))
         return
 
     if cmd in ("pause", "resume", "status", "advise"):
