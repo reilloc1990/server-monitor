@@ -472,22 +472,32 @@ def vast_health(state, seen, first_run):
                 m["hot_alerted"] = False
             m["temp"] = t
 
+        # When each problem first showed up, so a rental's end is never blamed on an older one.
+        # 0 = it was already there when we started tracking it.
+        since = m.setdefault("problem_since", {})
+        problems = {"vm": m.get("vm_error"), "selftest": st,
+                    "verified": "machine is not verified" if verified is False else None}
+        for name, text in problems.items():
+            if name not in since or (since[name] or {}).get("text") != text:
+                since[name] = {"text": text, "ts": now if name in since else 0}
+
         # Rental ended: GPUs rented went down. Report after a short wait, with likely causes.
         gr = e.get("gpus_rented") or 0
         if gr < m.get("gpus_rented_prev", gr) and not first_run and not m.get("rental_end"):
-            m["rental_end"] = {"ts": now, "from": m["gpus_rented_prev"], "to": gr, "reports": reports_prev}
+            m["rental_end"] = {"ts": now, "from": m["gpus_rented_prev"], "to": gr, "reports": reports_prev,
+                               "start": m.get("rental_from") or 0}
         m["gpus_rented_prev"] = gr
+        # Start of the current rental (the oldest one, if the GPUs are rented separately).
+        m["rental_from"] = (m.get("rental_from") or m.get("rented_since") or now) if gr else None
         pend = m.get("rental_end")
         if pend and now - pend["ts"] >= RENTAL_END_WAIT_S:
-            causes = []
-            if st:
-                causes.append(f"self-test error: {st}")
-            if m.get("vm_error"):
-                causes.append(f"VM error: {m['vm_error']}")
+            causes, older = [], []
+            for name, prefix in (("selftest", "self-test error: "), ("vm", "VM error: "), ("verified", "")):
+                if problems[name]:
+                    new = since[name]["ts"] >= pend.get("start", 0) and since[name]["ts"] > 0
+                    (causes if new else older).append(prefix + problems[name])
             if reports > pend.get("reports", reports):
                 causes.append("renter filed a report")
-            if verified is False:
-                causes.append("machine is not verified")
             if not online:
                 causes.append("machine went offline")
             if m.get("hot_alerted"):
@@ -495,6 +505,9 @@ def vast_health(state, seen, first_run):
             free = f"{pend['from'] - gr} GPU(s) freed, {gr} of {e.get('gpus')} still rented"
             if causes:
                 alert("🟠", label, "RENTAL ENDED with errors", where, desc, free, "likely cause: " + "; ".join(causes))
+            elif older:
+                alert("⚪", label, "rental ended, cause unknown", where, desc, free,
+                      "still showing from before this rental: " + "; ".join(older))
             else:
                 alert("⚪", label, "rental ended", where, desc, free, "no errors reported")
             m["rental_end"] = None
