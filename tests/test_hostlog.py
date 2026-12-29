@@ -7,6 +7,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 
 P = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "hostlog", "hostlog.py")
 spec = importlib.util.spec_from_file_location("hostlog", P)
@@ -66,7 +67,8 @@ class Classify(unittest.TestCase):
         ]:
             self.assertEqual((h.classify(src, text) or [None])[0], want, text)
         for text in ("usb 1-1: new high-speed USB device", "docker0: port 1(veth) entered disabled state",
-                     "python3[812]: segfault at 0 error 4 in libc.so.6"):
+                     "Kernel command line: quiet rcupdate.rcu_cpu_stall_cputime=1",
+                     "secret.py invoked oom-killer: gfp_mask=0xcc0", "python3[812]: segfault at 0 error 4 in libc.so.6"):
             self.assertIsNone(h.classify("kernel", text), text)
         # Real lines from a healthy TC192-00008
         for src, text in [
@@ -217,6 +219,44 @@ class Docker(Base):
 
 
 class Report(Base):
+    def test_first_report_from_tc192_00008(self):
+        """What its first report got wrong: routine sudo lines, unnamed containers, missing Xid 31."""
+        sudo = "vastai_kaalia : PWD=/var/lib/vastai_kaalia ; USER=root ; COMMAND=/usr/bin/timeout -k 75 60 nvidia-smi -pm 1"
+        self.assertIsNone(h.classify("vast", sudo))
+        self.assertTrue(h.NOISE_RE.search(h.clean(sudo)))  # as stored by the first version
+        cid = "3c9e01afe106bce17634668d322046bfc9f90444c7e6d204093b9f9d8f5de706"
+        L = self.store.line
+        L("kernel", "NVRM: Xid (PCI:0000:81:00): 31, pid=151311, name=blender, intr 00000000. MMU Fault: ENGINE GRAPHICS", 100)
+        L("docker", f'level=error msg="Error setting up exec command in container C.68619437: container {cid} is not running"', 200)
+        for i in range(3):
+            L("docker", f'level=info msg="ignoring event" container={i:064x} module=libcontainerd topic=/tasks/delete', 300 + i)
+        L("docker", f'level=info msg="Container failed to exit within 0s of signal 15 - using the force" container={cid}', 400)
+        r = h.build_report(self.store.mem, 0, 500, True, 150)
+        self.assertIn("Xid 31 (GPU memory page fault)", r)
+        self.assertIn("C.68619437 (3c9e01afe106) was told to stop", r)
+        self.assertIn("unnamed container exited", r)
+        self.assertIn("  x3, last", r)
+        self.assertIn("only went back to", r)
+
+    def test_history_import_merges(self):
+        old = h.DATA, h.EVENTS, h.STATE
+        h.DATA, h.EVENTS, h.STATE = self.r, self.r + "/events.jsonl", self.r + "/state.json"
+        self.addCleanup(lambda: [setattr(h, k, v) for k, v in zip(("DATA", "EVENTS", "STATE"), old)])
+        now = time.time()
+        live = h.Store(h.EVENTS)
+        live.add("vast", "vastai_kaalia : PWD=<removed> ; USER=<removed> ; COMMAND=<removed> -k 75 60 nvidia-smi -pm 1", ts=now)
+        live.add("docker", "C.1 (aaaaaaaaaaaa) stopped by itself, exit 1", "SELF_EXIT", "warn", now)
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now - 100))
+        put(self.r + h.KAALIA, f"[{stamp}.1] [Kaalia] Error: GPU error, unable to start instance.\n")
+        put(self.r + h.SELFTEST, "GPU 3 copy test bad\n")
+        with unittest.mock.patch.object(h, "journal_scan", return_value=(0, 0)), unittest.mock.patch.object(h, "dmesg_scan"):
+            for _ in range(2):  # reinstalling must not duplicate
+                st = {}
+                h.import_history(st)
+        self.assertEqual(sorted(e["code"] for e in h.read_events(0)), ["SELFTEST", "SELF_EXIT", "START_FAIL"])
+        h.tail_kaalia(live, st["offsets"])
+        self.assertEqual(len(h.read_events(0)), 3)  # nothing read twice after the import
+
     def test_failed_start_shows_what_came_before(self):
         t = time.time()
         self.store.line("kernel", "vfio-pci 0000:a1:00.0: not ready 65535ms after FLR; giving up", t - 200)
