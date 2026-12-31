@@ -595,6 +595,18 @@ def vast_health(state, seen, first_run):
         hidden = now - state.get("market_ts", 0) < 1800 and e.get("listed") and (e.get("gpus") or 0) > gr \
             and mid not in visible
         m["hidden_since"] = (m.get("hidden_since") or now) if hidden else None
+        # What renters see, for /monitor list and status.
+        if now - state.get("market_ts", 0) >= 1800:
+            m["search"] = "unknown"
+        elif not e.get("listed"):
+            m["search"] = "unlisted"
+        elif mid in visible:
+            m["search"] = "visible"
+        elif (e.get("gpus") or 0) <= gr:
+            m["search"] = "full"
+        else:
+            m["search"] = "hidden"
+        m["search_ts"] = state.get("market_ts")
         hidden = hidden and now - m["hidden_since"] >= HIDDEN_ALERT_S
         if hidden and not m.get("hidden_alerted"):
             if not first_run:
@@ -691,6 +703,19 @@ def idle_text(m):
     return f"idle {d}" if m.get("idle_exact") else f"idle at least {d}"
 
 
+def search_text(m):
+    """Whether renters can find the machine in Vast search, in words."""
+    v = m.get("search")
+    if not m.get("online"):
+        return "🙈 not in search (offline)"
+    age = f" (checked {_dur(time.time() - m['search_ts'])} ago)" if m.get("search_ts") else ""
+    return {"visible": "👁️ visible in search",
+            "hidden": "🙈 HIDDEN from search" + (f" for {_dur(time.time() - m['hidden_since'])}" if m.get("hidden_since") else ""),
+            "full": "not in search (fully rented, normal)",
+            "unlisted": "🙈 UNLISTED on Vast",
+            "unknown": "search visibility unknown" + age}.get(v, "search visibility not checked yet")
+
+
 def vast_rows(machines, which="all"):
     """One line per Vast machine (Terra serials first), filtered by rented / idle."""
     rows = []
@@ -706,6 +731,7 @@ def vast_rows(machines, which="all"):
         bits.append(f"rented {m.get('gpus_rented_prev', 0)}/{m.get('gpus', '?')} GPUs" if rented else idle_text(m) or "idle")
         if pct is not None:
             bits.append(f"{pct:.0f}% rented last 24h")
+        bits.append(search_text(m))
         if m.get("price"):
             bits.append(f"${m['price']:.2f}/GPU-hr")
         why = m.get("selftest_error") or (m.get("vm_error") if not rented else None)
@@ -940,6 +966,7 @@ class SlackAPI:
                     bits.append(f"{m['temp']:.0f}°C")
                 if m.get("price"):
                     bits.append(f"${m['price']:.2f}/GPU-hr")
+                bits.append(search_text(m))
             lines.append(f"• {src}: " + ", ".join(bits))
         probs = bad.get(serial, []) + [w.split(": ", 1)[-1] for w in watch]
         lines.append("Problems: " + ("; ".join(probs) if probs else "none"))

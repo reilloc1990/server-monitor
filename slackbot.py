@@ -22,7 +22,7 @@ HELP = """*Server monitor commands*
 • `/monitor resume TC192-00012`: resume alerts
 • `/monitor paused`: list paused machines
 • `/monitor status TC192-00012`: current problems, IP and rental state
-• `/monitor list`: every machine and its rental status
+• `/monitor list`: every machine, its rental status and whether renters can see it in Vast search
 • `/monitor rented`: machines rented on Vast right now
 • `/monitor idle`: machines NOT rented on Vast, how long idle, and why if there's an error
 • `/monitor advise TC192-00012`: ask the AI helper for a fix plan"""
