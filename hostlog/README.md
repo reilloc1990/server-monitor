@@ -13,7 +13,7 @@ sudo hostlog report --hours 72
 sudo hostlog report --at "2026-12-28 21:30"    # around one alert, in the server's local time
 ```
 `sudo python3 hostlog.py report` also works without installing. It then uses only what the server's own logs still
-have. Installing reads the last 14 days of those logs first. Update by running the same two commands again.
+have. Installing reads the last 14 days of those logs first, plus the kernel messages still in memory. Update by running the same two commands again.
 Remove with `sudo hostlog uninstall`.
 
 ## What it records
@@ -22,6 +22,7 @@ Remove with `sudo hostlog uninstall`.
 | Docker events | Each container's start and end, exit code, out-of-memory, and whether it was **stopped on request** or **stopped by itself** |
 | Kernel log | Xid errors, GPUs falling off the bus, PCIe, IOMMU, disk, RAM and CPU errors, hangs |
 | `kaalia.log`, `vastai` and `docker` services | Errors, without the lines healthy servers write all day |
+| `Error_testresults.log` | A copy of Vast's own test errors, if that file appears |
 | `/sys` | A GPU that stops answering (even when Vast still reports 8), loses its driver or drops PCIe lanes, and PCIe error counts |
 | Itself | Reboots, and shutdowns that weren't clean |
 
